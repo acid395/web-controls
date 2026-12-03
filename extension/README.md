@@ -13,7 +13,7 @@ account - and also feels instant from the first click. Those two things are
 in real tension: a model capable enough to reliably pick the right tool has
 to be several gigabytes, and that has to download once, over whatever
 network the user has. There's no way to make that instant. So `Ask` doesn't
-wait on one model - it tries three things in order, cheapest first:
+wait on one model - it tries the cheapest thing first:
 
 1. **`planTool()`**, a zero-download keyword matcher (USGS route only right
    now). Instant, free, no model involved, whenever it recognizes the phrasing.
@@ -30,10 +30,10 @@ wait on one model - it tries three things in order, cheapest first:
    balanced object is taken from the reply rather than parsing the whole of
    it, and a tool name it invents is rejected by name rather than failing
    obscurely.
-3. **Gemini's free tier** exists too, but on purpose isn't part of `Ask`'s
-   fallback chain - it needs a personal API key, which contradicts "easy to
-   use," so it stays a separate, explicit choice in the debug tools, not
-   something the default path reaches for on its own.
+3. **A hosted model** (Gemini's free tier, behind a personal API key) once
+   sat beside the local one in the debug tools. It has been removed: it
+   needed a key, which contradicts "easy to use," and it sent requests off
+   the machine. Every decision now comes from the local model.
 
 ## Working on a site nobody mapped
 

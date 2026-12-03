@@ -27,6 +27,22 @@
   // empty one, so allowing it changes nothing where this runs for real.
   const shell = () => window.__wcShellOrigin || location.origin;
   const fromParent = (e) => (e.source == null || e.source === window.parent) && (e.origin === shell() || e.origin === location.origin || e.origin === "");
+
+  // Under the proxy the agent knows the page by its real address (the shim
+  // reports it) and the page knows itself by its proxied one. Each side is
+  // given its own: a result goes up with proxied addresses made real, so an
+  // answer cites https://www.drought.gov/... and not the proxy, and an
+  // argument comes down with this site's real address made proxied, so a
+  // link the agent was told about is found as the page has it.
+  const own = window.__wcRealOrigin && window.__wcRealOrigin !== location.origin ? window.__wcRealOrigin : null;
+  const ownAddress = own && new RegExp(`${own.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![a-z0-9.:-])`, "gi");
+  const each = (v, f) => (typeof v === "string" ? f(v)
+    : Array.isArray(v) ? v.map((x) => each(x, f))
+      : v && typeof v === "object" && Object.getPrototypeOf(v) === Object.prototype ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, each(x, f)]))
+        : v);
+  const down = (args) => (ownAddress ? each(args, (s) => s.replace(ownAddress, location.origin)) : args);
+  const up = (result) => (typeof window.__wcRealText === "function" ? each(result, window.__wcRealText) : result);
+
   window.addEventListener("message", async (e) => {
     const m = e.data;
     if (!m || m.wc !== "page-call" || !fromParent(e)) return;
@@ -36,7 +52,7 @@
     const owner = names.map((n) => window[n])
       .find((t) => t && typeof t.nodeType !== "number" && typeof t[m.fn] === "function");
     if (!owner) return reply({ ok: false, error: `${m.fn} is not a function on any manifest loaded here` });
-    try { reply({ ok: true, result: wcPostable(await owner[m.fn](...(m.args || []))) }); }
-    catch (err) { reply({ ok: false, error: String((err && err.message) || err) }); }
+    try { reply({ ok: true, result: up(wcPostable(await owner[m.fn](...down(m.args || [])))) }); }
+    catch (err) { reply({ ok: false, error: up(String((err && err.message) || err)) }); }
   });
 })();

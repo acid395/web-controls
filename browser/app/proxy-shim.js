@@ -6,9 +6,10 @@
  *
  *   1. Keep the site inside the proxy. The page is on its own subdomain
  *      with its real path, so its own links and requests already work. Its
- *      requests to other sites (fetch, XHR, beacons, event streams) are
- *      pointed at those sites' proxied addresses, so they neither fail on
- *      CORS nor go round the server; navigations to other sites, new-tab
+ *      requests to other sites (fetch, XHR, beacons, event streams, and a
+ *      map's worker fetching tiles) are pointed at those sites' proxied
+ *      addresses, so they neither fail on CORS nor go round the server;
+ *      navigations to other sites, new-tab
  *      links and window.open stay in this frame, where the address bar is.
  *   2. Tell the address-bar page where the frame is (the real address) and
  *      when it changes: at the start of every document, when it is ready,
@@ -27,61 +28,79 @@
   const PROXY = tag.dataset.proxy;
   window.__wcShellOrigin = ME;
 
-  // --- addresses (the scheme of proxy-url.js, inline) ----------------------
-  const SUFFIX = `.${PROXY}`;
-  const encodeOrigin = (u) => {
-    const host = u.hostname.toLowerCase();
-    if (!host || host.includes("--") || host.startsWith("[")) return null;
-    let label = host.replace(/\./g, "--");
-    if (u.protocol === "http:") label = `http---${label}`;
-    if (u.port) label += `---${u.port}`;
-    return label;
-  };
-  const decodeLabel = (label) => {
-    let protocol = "https:", rest = label, port = "";
-    if (rest.startsWith("http---")) { protocol = "http:"; rest = rest.slice(7); }
-    const m = rest.match(/---(\d{1,5})$/);
-    if (m) { port = `:${m[1]}`; rest = rest.slice(0, -m[0].length); }
-    const host = rest.replace(/--/g, ".");
-    return /^[a-z0-9.-]+$/.test(host) && !host.startsWith(".") && !host.endsWith(".") ? `${protocol}//${host}${port}` : null;
-  };
-  const isProxied = (u) => u.protocol === location.protocol && u.host.endsWith(SUFFIX) && u.host.length > SUFFIX.length;
-  const toProxy = (u) => { const label = encodeOrigin(u); return label ? `${location.protocol}//${label}${SUFFIX}${u.pathname}${u.search}${u.hash}` : null; };
-  const toReal = (href) => {
-    try {
-      const u = new URL(href);
-      const real = isProxied(u) ? decodeLabel(u.host.slice(0, -SUFFIX.length)) : null;
-      return real ? real + u.pathname + u.search + u.hash : href;
-    } catch (e) { return href; }
-  };
-  window.__wcRealOrigin = toReal(`${location.origin}/`).slice(0, -1);
-
-  // Names, not places the page fetches; and a bot-check widget (Turnstile,
-  // reCAPTCHA, hCaptcha), which only runs from its own origin.
-  const NOT_ROUTED = /^(www\.w3\.org|schema\.org|ogp\.me|purl\.org|xmlns\.com|challenges\.cloudflare\.com|(www\.)?recaptcha\.net|(js\.|api\.)?hcaptcha\.com)$/i;
-  // The proxied address for an http(s) address of another site, or null
-  // when it is to be left alone.
-  function route(url) {
-    let u;
-    try { u = new URL(String(url), document.baseURI); } catch (e) { return null; }
-    if (!/^https?:$/.test(u.protocol) || u.origin === ME || isProxied(u) || NOT_ROUTED.test(u.hostname)) return null;
-    return toProxy(u);
+  // --- addresses (the scheme of proxy-url.js) and routing -------------------
+  // These two functions use nothing from around them, so a worker can be
+  // given a copy of them as text (see "workers" below).
+  function wcRouter(cfg) {
+    const SUFFIX = `.${cfg.proxy}`;
+    // Names, not places the page fetches; and a bot-check widget (Turnstile,
+    // reCAPTCHA, hCaptcha), which only runs from its own origin.
+    const NOT_ROUTED = /^(www\.w3\.org|schema\.org|ogp\.me|purl\.org|xmlns\.com|challenges\.cloudflare\.com|(www\.)?recaptcha\.net|(js\.|api\.)?hcaptcha\.com)$/i;
+    const encodeOrigin = (u) => {
+      const host = u.hostname.toLowerCase();
+      if (!host || host.includes("--") || host.startsWith("[")) return null;
+      let label = host.replace(/\./g, "--");
+      if (u.protocol === "http:") label = `http---${label}`;
+      if (u.port) label += `---${u.port}`;
+      return label;
+    };
+    const decodeLabel = (label) => {
+      let protocol = "https:", rest = label, port = "";
+      if (rest.startsWith("http---")) { protocol = "http:"; rest = rest.slice(7); }
+      const m = rest.match(/---(\d{1,5})$/);
+      if (m) { port = `:${m[1]}`; rest = rest.slice(0, -m[0].length); }
+      const host = rest.replace(/--/g, ".");
+      return /^[a-z0-9.-]+$/.test(host) && !host.startsWith(".") && !host.endsWith(".") ? `${protocol}//${host}${port}` : null;
+    };
+    const isProxied = (u) => u.protocol === cfg.protocol && u.host.endsWith(SUFFIX) && u.host.length > SUFFIX.length;
+    const toProxy = (u) => { const label = encodeOrigin(u); return label ? `${cfg.protocol}//${label}${SUFFIX}${u.pathname}${u.search}${u.hash}` : null; };
+    const toReal = (href) => {
+      try {
+        const u = new URL(href);
+        const real = isProxied(u) ? decodeLabel(u.host.slice(0, -SUFFIX.length)) : null;
+        return real ? real + u.pathname + u.search + u.hash : href;
+      } catch (e) { return href; }
+    };
+    // The proxied address for an http(s) address of another site, or null
+    // when it is to be left alone.
+    const route = (url, base) => {
+      let u;
+      try { u = new URL(String(url), base); } catch (e) { return null; }
+      if (!/^https?:$/.test(u.protocol) || u.origin === cfg.me || isProxied(u) || NOT_ROUTED.test(u.hostname)) return null;
+      return toProxy(u);
+    };
+    return { route, toProxy, toReal };
   }
+  // fetch and XMLHttpRequest, in a window or a worker.
+  function wcRouteRequests(scope, route) {
+    const nativeFetch = scope.fetch;
+    if (nativeFetch) {
+      scope.fetch = function (input, init) {
+        try {
+          if (typeof Request !== "undefined" && input instanceof Request) { const to = route(input.url); if (to) input = new Request(to, input); }
+          else { const to = route(String(input)); if (to) input = to; }
+        } catch (e) { /* as the page wrote it */ }
+        return nativeFetch.call(scope, input, init);
+      };
+    }
+    if (scope.XMLHttpRequest) {
+      const xo = scope.XMLHttpRequest.prototype.open;
+      scope.XMLHttpRequest.prototype.open = function (method, url, ...rest) { try { const to = route(String(url)); if (to) url = to; } catch (e) { /* as written */ } return xo.call(this, method, url, ...rest); };
+    }
+  }
+  const CFG = { me: ME, proxy: PROXY, protocol: location.protocol };
+  const router = wcRouter(CFG);
+  const { toProxy, toReal } = router;
+  const route = (url) => router.route(url, document.baseURI);
+  window.__wcRealOrigin = toReal(`${location.origin}/`).slice(0, -1);
   window.__wcProxyFix = (u) => route(u) || u;
+  // Every proxied address in a piece of text, real again: what the page's
+  // bridge hands the agent names sites as they are, not as served here.
+  const PROXIED = new RegExp(`${location.protocol}//[a-z0-9-]+\\.${PROXY.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![a-z0-9.:-])`, "gi");
+  window.__wcRealText = (s) => String(s).replace(PROXIED, (m) => toReal(`${m}/`).slice(0, -1));
 
   // --- 1. requests ----------------------------------------------------------
-  const nativeFetch = window.fetch;
-  if (nativeFetch) {
-    window.fetch = function (input, init) {
-      try {
-        if (typeof Request !== "undefined" && input instanceof Request) { const to = route(input.url); if (to) input = new Request(to, input); }
-        else { const to = route(String(input)); if (to) input = to; }
-      } catch (e) { /* as the page wrote it */ }
-      return nativeFetch.call(window, input, init);
-    };
-  }
-  const xo = XMLHttpRequest.prototype.open;
-  XMLHttpRequest.prototype.open = function (method, url, ...rest) { try { const to = route(String(url)); if (to) url = to; } catch (e) { /* as written */ } return xo.call(this, method, url, ...rest); };
+  wcRouteRequests(window, route);
   if (navigator.sendBeacon) { const sb = navigator.sendBeacon; navigator.sendBeacon = function (url, data) { return sb.call(this, route(String(url)) || url, data); }; }
   if (typeof EventSource === "function") {
     const Native = EventSource;
@@ -91,6 +110,53 @@
   }
   if (navigator.serviceWorker && navigator.serviceWorker.register) {
     navigator.serviceWorker.register = () => Promise.reject(new Error("service workers are not run through the web-controls proxy"));
+  }
+
+  // Workers. Map libraries (MapLibre, Mapbox) build their worker from a
+  // blob and fetch tiles in it, where none of the above has run: a site's
+  // tiles at its real address went out directly and failed on CORS, and
+  // water.noaa.gov's map drew none. A worker made from a blob now starts
+  // with the same routing, then the script it was made from. One made
+  // from a URL is left as it is: its own relative addresses resolve
+  // against that URL, which a wrapper would change.
+  const WORKER_PRELUDE = `${wcRouter}\n${wcRouteRequests}\n(function () { var r = wcRouter(${JSON.stringify(CFG)}); wcRouteRequests(self, function (u) { return r.route(u, self.location.href); }); })();\n`;
+  window.__wcWorkerPrelude = WORKER_PRELUDE;
+  if (URL.createObjectURL && URL.revokeObjectURL) {
+    const asScript = (code) => URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
+    const wrapped = new Map(); // one wrapper per blob, so a SharedWorker is still shared
+    const keep = new Set();
+    // The blob a wrapper loads is read when the worker starts, a moment
+    // after the page may have revoked it, which the browser would have
+    // allowed: a revoke of one waits a minute.
+    const revoke = URL.revokeObjectURL;
+    URL.revokeObjectURL = function (href) {
+      if (keep.has(String(href))) { setTimeout(() => { keep.delete(String(href)); revoke.call(URL, href); }, 60000); return undefined; }
+      return revoke.call(URL, href);
+    };
+    const wrapWorker = (Native) => {
+      const Wrapped = function (url, options) {
+        let start = url;
+        try {
+          const u = new URL(String(url), document.baseURI);
+          if (u.protocol === "blob:") {
+            const module = !!(options && typeof options === "object" && options.type === "module");
+            const key = `${module}|${u.href}`;
+            if (!wrapped.has(key)) {
+              wrapped.set(key, module
+                ? asScript(`import ${JSON.stringify(asScript(WORKER_PRELUDE))};\nimport ${JSON.stringify(u.href)};\n`)
+                : asScript(`${WORKER_PRELUDE}importScripts(${JSON.stringify(u.href)});\n`));
+            }
+            keep.add(u.href);
+            start = wrapped.get(key);
+          }
+        } catch (e) { start = url; }
+        return new Native(start, options);
+      };
+      Wrapped.prototype = Native.prototype;
+      return Wrapped;
+    };
+    if (typeof Worker === "function") window.Worker = wrapWorker(Worker);
+    if (typeof SharedWorker === "function") window.SharedWorker = wrapWorker(SharedWorker);
   }
 
   // Scripts from services that check the asking site's address (Google

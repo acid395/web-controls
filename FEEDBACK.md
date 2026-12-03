@@ -14,17 +14,17 @@ site-specific code anywhere in the repo.
 
 ## Setting it up
 
-You need Chrome and a GPU that supports WebGPU. The default model is Llama
-3.1 8B, about 5GB, downloaded once and cached after that.
+You need Chrome and a GPU that supports WebGPU. The default model is Qwen3
+4B, about 3.4GB, downloaded once and cached after that.
 
 **Check `diagnose` before timing anything.** Type it in the ask box and read
 the `model speed` line: twelve tokens in, twelve out, with no page involved.
 Two machines running this same build measured 20-40 tokens a second and 0.1 -
 a difference of two orders of magnitude, on a model that loaded perfectly and
 reported ready on both. The slow one was an Apple laptop where every other
-check passed. If yours reads under a token a second, the 8B cannot run there
-and nothing about the instruction will change that; say `use 3b` or
-`use qwen`.
+check passed. If yours reads under a token a second, the model you picked cannot
+run there and nothing about the instruction will change that; say `use 3b`
+or `use 1b`.
 
 Nothing switches models for you. An earlier build did, silently, and a card
 then credited an answer to a model that had never been loaded - so the model

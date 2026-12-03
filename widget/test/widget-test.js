@@ -608,6 +608,19 @@ const flat = (t) => String(t || "").toLowerCase().replace(/\s+/g, " ").trim();
     check("and that it loaded", seen.join(","), "loading,complete");
     const inv = await wc.inventory();
     check("inventory() reads the frame", !!(inv && inv.controls) && JSON.stringify(inv.controls).includes("30-year average"), JSON.stringify(inv).slice(0, 200));
+    check("and names the page by its real address, not the proxy's", inv.url === "https://www.lakes.example/" && !JSON.stringify(inv).includes("localhost:8787"), String(inv.url));
+    // What the agent is told and what it hands back, across the bridge: a
+    // proxied address goes up real, and this site's real address comes down
+    // as the page has it.
+    frame.contentWindow.ECHO = { same: (u) => ({ isHere: u === `${SITE}/reports`, other: u, here: frame.contentWindow.location.href }) };
+    const echo = await fp.call({ fn: "same", args: ["https://www.lakes.example/reports"] }, ["ECHO"]);
+    check("the site's real address reaches the page as its proxied one", echo.ok && echo.result.isHere === true, JSON.stringify(echo));
+    check("and the page's address reaches the agent real", echo.result.here, "https://www.lakes.example/");
+    const other = await fp.call({ fn: "same", args: ["https://www.weather.gov/x"] }, ["ECHO"]);
+    check("another site's address is passed as it is", other.result.other, "https://www.weather.gov/x");
+    frame.contentWindow.ECHO.fail = () => { throw new Error(`no such page: ${frame.contentWindow.location.origin}/nope`); };
+    const failed = await fp.call({ fn: "fail", args: [] }, ["ECHO"]);
+    check("an error names the real address too", failed.error, "no such page: https://www.lakes.example/nope");
     const res = await wc.ask("overlay the long-term normal on the chart");
     check("an ask is carried out in the frame", frame.contentDocument.getElementById("avg").checked === true, JSON.stringify(res).slice(0, 300));
     const back = await fp.call({ fn: "goBack", args: [] }, ["GENERIC"]);

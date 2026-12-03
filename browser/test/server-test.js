@@ -106,6 +106,12 @@ const raw = (port, p, { host = "localhost:8787", headers = {}, method = "GET" } 
       url: `${SITE}/data`, runScripts: "dangerously", virtualConsole,
     });
     const w = dom.window;
+    // jsdom has no workers or blob URLs: stand-ins that keep what they get.
+    const blobs = [];
+    const revoked = [];
+    w.Worker = function (url, options) { this.url = url; this.options = options; };
+    w.URL.createObjectURL = (b) => { blobs.push(b); return `blob:${SITE}/b${blobs.length}`; };
+    w.URL.revokeObjectURL = (u) => revoked.push(u);
     // The tag's src is not fetched in this jsdom; the script is run in its place.
     const tag = w.document.querySelector("script");
     const run = w.document.createElement("script"); run.textContent = shim;
@@ -119,6 +125,9 @@ const raw = (port, p, { host = "localhost:8787", headers = {}, method = "GET" } 
     check("one to the site's own real address too", fix("https://www.drought.gov/api/x"), "http://www--drought--gov.localhost:8787/api/x");
     check("a relative one is already right", fix("/api/local"), "/api/local");
     check("and an already proxied one is left", fix("http://api--example--org.localhost:8787/v1"), "http://api--example--org.localhost:8787/v1");
+    check("proxied addresses in text are made real for the agent",
+      w.__wcRealText(`see ${SITE}/x, http://http---api--example--org---8080.localhost:8787/v and http://localhost:8787/`),
+      "see https://www.drought.gov/x, http://api.example.org:8080/v and http://localhost:8787/");
     check("a bot-check widget stays on its own origin", fix("https://challenges.cloudflare.com/turnstile/v0/api.js"), "https://challenges.cloudflare.com/turnstile/v0/api.js");
     check("so does a namespace", fix("http://www.w3.org/2000/svg"), "http://www.w3.org/2000/svg");
     const s = w.document.createElement("script");
@@ -129,6 +138,36 @@ const raw = (port, p, { host = "localhost:8787", headers = {}, method = "GET" } 
     check("any other script loads from where it is", s2.getAttribute("src"), "https://cdn.example.org/lib.js");
     s2.setAttribute("src", "https://maps.google.com/maps/api/js");
     check("set as an attribute too", s2.getAttribute("src"), "http://maps--google--com.localhost:8787/maps/api/js");
+    // A map's worker: made from a blob, it fetches the site's tiles at their
+    // real address, where they fail on CORS unless routed in the worker too.
+    {
+      const vm = require("vm");
+      const sent = [];
+      const scope = { location: { href: `blob:${SITE}/0d6f` }, URL, fetch: (u) => sent.push(String(u)) };
+      scope.self = scope;
+      scope.XMLHttpRequest = function () {};
+      scope.XMLHttpRequest.prototype.open = function (m, u) { sent.push(String(u)); };
+      vm.createContext(scope);
+      vm.runInContext(w.__wcWorkerPrelude, scope);
+      scope.fetch("https://www.drought.gov/map/tiles/3/2/2.pbf");
+      new scope.XMLHttpRequest().open("GET", "https://api.example.org/v1");
+      scope.fetch("https://challenges.cloudflare.com/x");
+      check("a worker's request to the site's real address goes to its proxied one", sent[0], `${SITE}/map/tiles/3/2/2.pbf`);
+      check("and one to another site, by XHR, through the proxy too", sent[1], "http://api--example--org.localhost:8787/v1");
+      check("with the same exceptions as the page", sent[2], "https://challenges.cloudflare.com/x");
+      const orig = `blob:${SITE}/maplibre-worker`;
+      const wk = new w.Worker(orig);
+      check("a worker made from a blob starts with that routing, then its own script", wk.url !== orig && /^blob:/.test(wk.url) && wk instanceof w.Worker);
+      const code = await blobs[blobs.length - 1].text();
+      check("which it loads as the page made it", code.includes("wcRouteRequests(self") && code.endsWith(`importScripts(${JSON.stringify(orig)});\n`), code.slice(-120));
+      check("one wrapper per blob, so a shared worker stays shared", new w.Worker(orig).url === wk.url);
+      w.URL.revokeObjectURL(orig);
+      check("a revoke right after does not pull the script out from under it", revoked.length === 0);
+      const mod = new w.Worker(`blob:${SITE}/mod`, { type: "module" });
+      const modCode = await blobs[blobs.length - 1].text();
+      check("a module worker imports the routing first", /^import "blob:[^"]+";\nimport "blob:http:\/\/www--drought--gov\.localhost:8787\/mod";\n$/.test(modCode) && mod.options.type === "module", modCode);
+      check("a worker from a URL is left as it is", new w.Worker("/js/worker.js").url, "/js/worker.js");
+    }
     w.history.pushState(null, "", "/map?lat=1");
     check("pushState is the site's own, untouched", w.location.pathname + w.location.search, "/map?lat=1");
     const form = w.document.createElement("form");

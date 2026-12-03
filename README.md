@@ -53,12 +53,15 @@ Nothing leaves the browser but the requests sent to the public agency APIs.
 ## Run the tests
 
 ```
-node extension/test/run-tests.js          # 1216 tests, no network needed
+cd extension/test && npm install && cd ../..   # jsdom, once
+node extension/test/run-tests.js          # the extension's agent, ~2,300 checks, no network
 node extension/test/run-tests.js --live   # also calls the real agency APIs
+node widget/test/widget-test.js           # the widget, in a jsdom page
+node browser/test/server-test.js          # the mini browser's proxy, no network
+node viewer/test/viewer-test.js           # the viewer prototype
 ```
 
-The offline tests need no setup. For the browser-DOM ones,
-`cd extension/test && npm install` pulls in jsdom.
+The widget and mini browser tests use the same jsdom, so install it first.
 
 
 ## How it works, briefly
@@ -76,8 +79,10 @@ A question takes the cheapest route that can answer it:
    fallback that works on any page.
 4. **A local AI model**, off by default. Everything above is plain pattern
    matching — instant, and it runs on any machine. The model is there for
-   phrasings the patterns don't cover, but it downloads ~2GB and is slow, so
-   it's opt-in rather than assumed.
+   phrasings the patterns don't cover. It runs in the browser on the
+   machine's own GPU (WebGPU), so nothing typed leaves it, but the default,
+   Qwen3 4B, is a ~3.4 GB download and slow on a laptop, so it's opt-in
+   rather than assumed.
 
 When it can't answer, it says what it understood, what it searched, and what
 the page can actually do.
