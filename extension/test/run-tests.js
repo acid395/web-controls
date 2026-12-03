@@ -11,6 +11,9 @@
  * Those are invisible to type checking and to "does it crash" testing, which
  * is why they are pinned here by name.
  */
+// The verdict prints through this: async sections replace console.log while
+// they run, and a summary printed into their no-op looked like a stopped run.
+const realLog = console.log;
 // Declared up here, not beside report(): the nested call sites below run
 // first, and a `let` declared after them is in the temporal dead zone.
 // jsdom refuses to navigate and throws asynchronously when something tries.
@@ -1884,9 +1887,6 @@ else {
 // something to wait for. The toolbar badge is the only surface always visible.
 {
   const bgb = loadBackground({});
-  const say = (text) => {
-    for (const fn of (bgb.__messageHandlers || [])) fn({ type: "llmProgress", text }, { id: "t" }, () => {});
-  };
   // Driven through the real listener, so this tests what Chrome would deliver.
   bgb.__ask({ type: "llmProgress", text: "Fetching param cache[12/38]: 41% completed, 12 secs elapsed" },
     { timeoutMs: 50 }).catch(() => {});
@@ -2531,12 +2531,12 @@ else {
     <label><input type="checkbox" id="leg"> Show legend</label></body></html>`, { url: "https://www.drought.gov/" });
   if (page) {
     const bg = loadBackground({ page });
-    let interrupts = 0; let slow = true;
+    let slow = true;
     const plan = (m) => ({ ok: true, step: { steps: [{ name: (m.controls.find((c) => /legend/i.test(String(c.label))) || {}).label, do: "check", on: true }] } });
     bg.__plans = true;
     bg.__model = (m) => {
       if (m.type === "llmStatus") return { ready: true, hasGpu: true };
-      if (m.type === "panelInterrupt") { interrupts++; return { ok: true }; }
+      if (m.type === "panelInterrupt") return { ok: true };
       if (m.type === "llmStep" && m.mode === "plan") return slow ? new Promise((r) => setTimeout(() => r(plan(m)), 3000)) : plan(m);
       if (m.type === "llmStep") return { ok: true, step: { do: "finish", answer: "" } };
       return undefined;
@@ -4644,14 +4644,13 @@ else {
   if (page) {
     const bgE = loadBackground({ page });
     let embedCalls = 0;
-    let offscreenWoken = 0;
     bgE.__model = (m) => {
       if (m.type === "llmStatus") return { ready: true, hasGpu: true, model: "Llama-3.2-3B-Instruct-q4f16_1-MLC" };
       if (m.type === "llmEmbed") { embedCalls++; return { ok: false, error: "out of memory" }; }
       if (m.type === "llmStep") return { ok: true, step: { do: "finish", answer: "" } };
       return undefined;
     };
-    bgE.ensureOffscreenDocument = async () => { offscreenWoken++; };
+    bgE.ensureOffscreenDocument = async () => {};
     runAsync(async () => {
       // Three asks in a row against an embedder that cannot load.
       for (let i = 0; i < 3; i++) {
@@ -5775,8 +5774,13 @@ else {
 
     // Then the whole path, with no model: nothing pressed for something absent.
     const pressed = [];
+    const opens = [];
     for (const b of page.document.querySelectorAll("button")) {
-      b.addEventListener("click", () => pressed.push(b.textContent.trim()));
+      // Capture runs before the page's own handler flips aria-expanded.
+      b.addEventListener("click", () => {
+        pressed.push(b.textContent.trim());
+        if (b.getAttribute("aria-expanded") !== "true") opens.push(b.textContent.trim());
+      }, true);
     }
     const bgd4 = loadBackground({ page });
     bgd4.__model = (m) => (m.type === "llmStatus" ? { ready: false, hasGpu: true } : undefined);
@@ -5788,7 +5792,11 @@ else {
       // door unrelated to the request, or any door twice.
       ensure("nothing unrelated is pressed on the way to refusing",
         !pressed.includes("Other water data resources"), pressed);
-      check("and no door is pressed twice", pressed.length, new Set(pressed).size);
+      check("and no door is opened twice", opens.length, new Set(opens).size);
+      // A door opened while looking, for something that was not there, is
+      // shut again: the page is left as it was found.
+      check("and every door ends as it was found",
+        [...page.document.querySelectorAll("button")].map((b) => b.getAttribute("aria-expanded")).join(","), "false,false,false");
       ensure("and is refused rather than claimed",
         r.ok === false || /did not work|clearly does|nothing on this page/i
           .test(String((r.display || {}).title || r.error || "")),
@@ -9760,7 +9768,6 @@ if (bareBox) {
   check("and one sharing its row with a paragraph is named after its neighbour",
     (boxes.find((c) => c.name === "fi") || {}).label, "Flood Inundation");
 
-  const bg = loadBackground({ page: bareBox });
   runAsync(async () => {
     for (const phrasing of ["click flood inundation", "enable flood inundation"]) {
       const page = loadPage(bareBox.document.documentElement.outerHTML,
@@ -10314,6 +10321,40 @@ else {
       conditional.document.getElementById("fi").checked, false);
     ensure("the card says what it opened",
       /opened "Layers"/.test((r.display || {}).subtitle || ""), (r.display || {}).subtitle);
+  });
+}
+
+section("a door that led nowhere is shut again");
+// "reset" on RadarViz with no model: the Reset all filters button shares the
+// word, so it was pressed as though it opened something, and the Settings
+// toggle after it. Nothing appeared, the search box had been cleared, the
+// settings panel was left open, and the card said nothing matched.
+const doorsPage = loadPage(`<!doctype html><html><head><title>Radar</title></head><body>
+  <input id="q" aria-label="Search radar sites" value="KTLX">
+  <button id="resetBtn" aria-label="Reset all filters and selections">Reset</button>
+  <button id="settingsToggle" aria-expanded="false" aria-controls="sp">Settings</button>
+  <div id="sp" hidden><label for=w>Workers</label><input id=w type=number value=2></div>
+  <script>
+    document.getElementById("resetBtn").addEventListener("click", () => { document.getElementById("q").value = ""; });
+    const t = document.getElementById("settingsToggle");
+    t.addEventListener("click", () => {
+      const open = t.getAttribute("aria-expanded") !== "true";
+      t.setAttribute("aria-expanded", String(open));
+      document.getElementById("sp").hidden = !open;
+    });
+  <\/script></body></html>`, { url: "https://radarviz.example.org/" });
+if (!doorsPage) skip("doors that led nowhere", "jsdom not installed");
+else {
+  const bgDoors = loadBackground({ page: doorsPage });
+  runAsync(async () => {
+    await bgDoors.chrome.storage.local.set({ localModelEnabled: false });
+    const r = await bgDoors.__ask({ type: "smartAsk", instruction: "reset" });
+    check("a plain button sharing a word is not pressed as a door",
+      doorsPage.document.getElementById("q").value, "KTLX");
+    check("a toggle opened while looking is shut again",
+      doorsPage.document.getElementById("settingsToggle").getAttribute("aria-expanded"), "false");
+    ensure("and the card does not claim anything was pressed",
+      !((r.metrics && r.metrics.acted) || []).length, r.metrics && r.metrics.acted);
   });
 }
 
@@ -13126,13 +13167,13 @@ function report() {
     failures.push({ label: "the suite aborted partway", expected: "the whole file runs",
       actual: "a throw in the module body skipped every section below it" });
   }
-  console.log(`\n${passed} passed, ${failed} failed, ${skipped} skipped`);
+  realLog(`\n${passed} passed, ${failed} failed, ${skipped} skipped`);
   if (skipped) {
-    console.log(`\n  ${skipped} section(s) skipped. For the full suite:` +
+    realLog(`\n  ${skipped} section(s) skipped. For the full suite:` +
       `\n    cd extension/test && npm install`);
   }
   for (const f of failures) {
-    console.log(`\n  ${f.label}\n    got      ${JSON.stringify(f.actual)}\n    expected ${JSON.stringify(f.expected)}`);
+    realLog(`\n  ${f.label}\n    got      ${JSON.stringify(f.actual)}\n    expected ${JSON.stringify(f.expected)}`);
   }
   process.exit(failed ? 1 : 0);
 }
@@ -13141,10 +13182,6 @@ function report() {
 // summary and process.exit() out from under tests still in flight - it cut
 // 287 down to 71. An exit hook fires once the event loop has drained, which
 // is the only point at which "did the summary ever run" can be answered.
-// Captured before any test can silence it. The async sections replace
-// console.log while they run, so a process that exited mid-section printed
-// its summary into a no-op - the run looked like it had simply stopped.
-const realLog = console.log;
 
 // Found by the first live run of the hand-written set, on a monitoring
 // location with a 3B loaded. Each of these was a row that went wrong for a
@@ -13910,7 +13947,7 @@ const realLog = console.log;
   };
   const p1 = leaflet();
   if (p1) {
-    const pressed = wire(p1);
+    wire(p1);
     const bg1 = loadBackground({ page: p1 });
     bg1.__model = (m) => (m.type === "llmStatus" ? { ready: false } : undefined);
     runAsync(async () => {
@@ -14173,12 +14210,12 @@ function installSummaryHooks() {
     exiting = true;
     if (reported) return;
     reported = true;
-    console.log(`\n${passed} passed, ${failed} failed, ${skipped} skipped`);
+    realLog(`\n${passed} passed, ${failed} failed, ${skipped} skipped`);
     if (!bodyDone) {
-      console.log("\n  the suite aborted partway - sections below the throw never ran");
+      realLog("\n  the suite aborted partway - sections below the throw never ran");
     }
     if (skipped) {
-      console.log(`\n  ${skipped} section(s) skipped. For the full suite:` +
+      realLog(`\n  ${skipped} section(s) skipped. For the full suite:` +
         `\n    cd extension/test && npm install`);
     }
     process.exitCode = failed || !bodyDone ? 1 : 0;
@@ -15338,7 +15375,7 @@ runAsync(async () => {
       eachLayer(cb) { cb({ getLatLng: () => ({ lat: 40, lng: -100 }) }); cb({ getLatLng: () => ({ lat: 41, lng: -101 }), getPopup: () => ({ getContent: () => "Site B" }) }); } };
     const tools = pts.GENERIC.pageTools().tools.filter((t) => t.name.startsWith("open") && /map/.test(t.description)).map((t) => t.name);
     check("a named point is its own tool", tools.join(","), "openSiteB");
-    const r = await pts.GENERIC.pageToolCall("openSiteB", {}).catch((e) => ({ error: e.message }));
+    await pts.GENERIC.pageToolCall("openSiteB", {}).catch((e) => ({ error: e.message }));
     check("and opening it goes to that point, not the first one", JSON.stringify(calls[0] || null), "[41,-101]");
   });
   const xy = loadPage(`<!doctype html><html><body></body></html>`, { url: "https://example.gov/" });

@@ -296,7 +296,6 @@
       if (this.mapVisible() !== !!visible) this.toggleMap();
       return this.mapVisible();
     },
-    openFilters() { return clickByText(DISCOVERED.filtersToggleText); },
 
     // --- filter panel (auto-opens the panel; all async) ---
     async setRecency(x) {

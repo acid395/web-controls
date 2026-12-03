@@ -53,7 +53,7 @@ const RUNTIME = [
   "manifest.json", "background.js", "content/bridge.js",
   "offscreen/offscreen.html", "offscreen/offscreen.js", "offscreen/vendor/web-llm.js",
   "popup/popup.html", "popup/popup.js", "popup/mic.html", "popup/mic.js",
-  "popup/panel-model.js", "README.md",
+  "popup/panel-model.js",
   ...fs.readdirSync(path.join(EXT, "page")).map((f) => "page/" + f),
   ...fs.readdirSync(path.join(EXT, "lib")).map((f) => "lib/" + f),
 ];
@@ -106,12 +106,15 @@ for (const rel of RUNTIME) {
   fs.copyFileSync(path.join(EXT, rel), to);
 }
 fs.copyFileSync(path.join(__dirname, "INSTALL.txt"), path.join(stage, "INSTALL.txt"));
+// Documentation, not runtime: shipped where the checkout has it.
+const readme = fs.existsSync(path.join(EXT, "README.md"));
+if (readme) fs.copyFileSync(path.join(EXT, "README.md"), path.join(stage, "README.md"));
 
 const zip = path.join(OUT, `web-controls-${version}.zip`);
 execFileSync("zip", ["-rqX", zip, "web-controls-extension", "-x", "*.DS_Store"], { cwd: OUT });
 
 const size = (fs.statSync(zip).size / 1048576).toFixed(1);
 fs.writeFileSync(stamp, version + "\n");
-console.log(`packaged v${version} - ${RUNTIME.length + 1} files, ${size}MB`);
+console.log(`packaged v${version} - ${RUNTIME.length + 1 + (readme ? 1 : 0)} files, ${size}MB`);
 console.log(`  folder: ${stage}`);
 console.log(`  zip:    ${zip}`);

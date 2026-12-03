@@ -35,7 +35,7 @@ fs.mkdirSync(path.join(OUT, "dist"), { recursive: true });
 for (const f of fs.readdirSync(path.join(WIDGET, "dist"))) {
   fs.copyFileSync(path.join(WIDGET, "dist", f), path.join(OUT, "dist", f));
 }
-fs.copyFileSync(path.join(WIDGET, "README.md"), path.join(OUT, "README.md"));
+if (fs.existsSync(path.join(WIDGET, "README.md"))) fs.copyFileSync(path.join(WIDGET, "README.md"), path.join(OUT, "README.md"));
 const pkg = JSON.parse(fs.readFileSync(path.join(WIDGET, "package.json"), "utf8"));
 delete pkg.scripts;
 fs.writeFileSync(path.join(OUT, "package.json"), `${JSON.stringify(pkg, null, 2)}\n`);
@@ -72,7 +72,8 @@ try {
   } else {
     git(["commit", "-q", "-m", `web-controls-widget ${pkg.version}, built from ${source}`], work);
     git(["push", "-q", "origin", BRANCH], work);
-    console.log(`published to ${BRANCH}: npm install github:acid395/web-controls#${BRANCH}`);
+    const repo = (git(["remote", "get-url", "origin"]).match(/github\.com[:/](.+?)(?:\.git)?$/) || [])[1] || "<owner>/<repo>";
+    console.log(`published to ${BRANCH}: npm install github:${repo}#${BRANCH}`);
   }
 } finally {
   try { git(["worktree", "remove", "--force", work]); } catch (e) { fs.rmSync(work, { recursive: true, force: true }); }

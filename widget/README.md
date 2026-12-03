@@ -57,7 +57,7 @@ const widget = mount({
 document.querySelector("#help").onclick = () => widget.ask("explain this chart");
 ```
 
-Nothing else to configure. With Vite or webpack 5, the model runtime (`web-llm.js`, about 6 MB) and its worker are copied into the app's build as separate files. They're fetched only when a visitor presses **Load model**, so the app's own bundle grows by about 115 KB gzipped.
+Nothing else to configure. With Vite or webpack 5, the model runtime (`web-llm.js`, about 6 MB) and its worker are copied into the app's build as separate files. They're fetched only when the model starts: when a visitor presses **Load model**, or on the first request that needs it. The app's own bundle grows by about 175 KB gzipped (measured in a webpack 5 production build). Pass `useModel: false` to never download it.
 
 **React**
 

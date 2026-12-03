@@ -3070,7 +3070,6 @@ function planGenericTool(instruction, inventory) {
     if (!scored.length) break;
 
     const best = scored[0];
-    const runnerUp = scored[1];
     // A near-tie is ambiguous only when both controls claim the same words;
     // controls covering different words are halves of one instruction.
     const sameWords = (a, b) => {
@@ -5066,6 +5065,8 @@ let panelHasModel = false;
 let lastDecisionBy = null;
 // Doors opened in this ask, shared by every path so none is pressed twice.
 let doorsOpenedThisAsk = new Set();
+// Pressed while looking, could not be shut again, and the ask failed: said on its card.
+let doorsLeftThisAsk = [];
 async function panelIsOpen() {
   try {
     const said = await chrome.runtime.sendMessage({ target: "panel", type: "panelPing" });
@@ -7822,7 +7823,9 @@ async function pursueGoal(routeGlobal, instruction, { maxSteps = 4, avoid = [] }
           continue;
         }
       }
-      const door = listed.find((d) => (d.related || d.generic) && fresh(d)) || listed.find((d) => d.section && fresh(d));
+      // One named for the request must say it opens something: a plain button
+      // sharing a word is the action itself ("reset" pressed Reset all filters).
+      const door = listed.find((d) => ((d.related && d.stated) || d.generic) && fresh(d)) || listed.find((d) => d.section && fresh(d));
       if (!door) break;
       // A section that held nothing is shut again. Each one tried earns a step, up
       // to eight.
@@ -7834,7 +7837,8 @@ async function pursueGoal(routeGlobal, instruction, { maxSteps = 4, avoid = [] }
       // A section the person had open is left open.
       if (opened && opened.ok && opened.result && opened.result.alreadyOpen && openSection === door) openSection = null;
       const appeared = (opened && opened.ok && opened.result.appeared) || 0;
-      steps.push({ did: "opened", label: door.label, appeared });
+      const pressed = !!(opened && opened.ok && opened.result && !opened.result.alreadyOpen && opened.result.by !== "hover");
+      steps.push({ did: "opened", label: door.label, appeared, selector: door.selector, stated: !!door.stated, related: !!door.related, pressed });
       // The very panel asked for opened and is empty: said in those words.
       if (!appeared && door.related) emptyPanel = door.label;
       if (!opened || !opened.ok) break;
@@ -7937,6 +7941,23 @@ async function pursueGoal(routeGlobal, instruction, { maxSteps = 4, avoid = [] }
     await runVerified(routeGlobal, { name: "pageClick", args: { selector: openSection.selector } }).catch(() => null);
     forgetPageTools();
     steps.push({ did: "closed", label: openSection.label });
+  }
+  // Nothing done: a door this run pressed only because its name is generic
+  // ("Settings") is shut again where it says it opens, so a failed search
+  // leaves the page as it was; one that does not say is named for the card.
+  // A door named for the request may be the request ("open the legend").
+  const lastPressed = acted[acted.length - 1];
+  const finished = (!remaining.length && acted.some((st) => st.proven))
+    || !!(lastPressed && lastPressed.ok && lastPressed.label && wholeNamedAmong(instruction, [{ label: lastPressed.label, kind: "a" }]));
+  if (!finished) {
+    for (const st of steps.filter((x) => x.did === "opened" && x.pressed && !x.related)) {
+      if (steps.some((x) => x.did === "closed" && x.label === st.label)) continue;
+      if (st.stated && st.selector) {
+        await runVerified(routeGlobal, { name: "pageClick", args: { selector: st.selector } }).catch(() => null);
+        forgetPageTools();
+        steps.push({ did: "closed", label: st.label });
+      } else doorsLeftThisAsk.push(st.label);
+    }
   }
   // Pressed, named completely, unconfirmable (a canvas layer): reported as
   // unconfirmed, not as failed.
@@ -10741,6 +10762,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       // the work starts.
       lastDecisionBy = null;
       doorsOpenedThisAsk = new Set();
+      doorsLeftThisAsk = [];
       const askId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       recordAsk(askId, msg.instruction, { status: "running" });
       const thisAsk = { id: askId, cancelled: false, done: false, wakers: [], instruction: String(msg.instruction || ""), sendResponse,
@@ -11567,7 +11589,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           if (!status || !status.ready) {
             // Which model is loading, and how far along.
             const which = modelName(status && status.model);
-            modelSkipped = !status ? "the local model is not answering"
+            const enabled = await isLocalModelEnabled().catch(() => true);
+            modelSkipped = !enabled ? "the local model is turned off"
+              : !status ? "the local model is not answering"
               : status.hasGpu === false
                 ? "this browser has no WebGPU, so the local model cannot run here"
               : status.loading || status.started
@@ -12977,22 +13001,35 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
         // Nothing matched: open what looks like it opens something and look again,
         // since a panel built with {#if open} does not exist until pressed.
+        // Doors pressed that led nowhere: shut again where they say they open,
+        // otherwise named on the card, since the page has changed.
+        const leftPressed = doorsLeftThisAsk;
         if (!commandLike || forceModel) { /* only for instructions */ } else {
           const found = await invokeOnActiveTab("disclosures", [{ match: wanted }])
             .catch(() => ({ ok: false }));
-          // Only doors named for the request or for holding controls.
+          // Only doors named for the request or for holding controls. One named
+          // for the request must say it opens something: a plain button sharing
+          // a word is the action itself ("reset" pressed Reset all filters here,
+          // and the card said nothing matched).
           const candidates = ((found.ok && found.result && found.result.disclosures) || [])
-            .filter((d) => (d.related || d.generic) && !doorsOpenedThisAsk.has(d.selector));
+            .filter((d) => ((d.related && d.stated) || d.generic) && !doorsOpenedThisAsk.has(d.selector));
+          const shutOrNote = async (d, opened) => {
+            if (d.related || !opened || !opened.ok || !opened.result || opened.result.alreadyOpen || opened.result.by === "hover") return;
+            if (d.stated) {
+              await runVerified(route.global, { name: "pageClick", args: { selector: d.selector } }).catch(() => null);
+              forgetPageTools();
+            } else leftPressed.push(d.label);
+          };
           for (const d of candidates.slice(0, 3)) {
             doorsOpenedThisAsk.add(d.selector);
             const opened = await invokeOnActiveTab("openDisclosure", [d.selector]).catch(() => null);
-            if (!opened || !opened.ok || !opened.result.appeared) continue;
+            if (!opened || !opened.ok || !opened.result.appeared) { await shutOrNote(d, opened); continue; }
 
             const fresh = await invokeOnActiveTab("inventory", [{ includeHidden: true }]).catch(() => ({ ok: false }));
-            if (!fresh.ok) continue;
+            if (!fresh.ok) { await shutOrNote(d, opened); continue; }
             forgetPageTools();
             const retry = planGenericTool(wantedOnly, fresh.result);
-            if (!retry || !retry.calls) continue;
+            if (!retry || !retry.calls) { await shutOrNote(d, opened); continue; }
 
             const steps = [];
             for (const call of retry.calls) {
@@ -13024,6 +13061,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           // Everything cheap was tried: report what was understood and searched.
           const why = explainFailure(msg.instruction || "", route, inv, { modelOff: true });
           why.hint = "name a measurement and a place (\"gage height in Wyoming\"), or use a control's own wording from the list above"
+          if (leftPressed.length && why.display) {
+            why.steps = leftPressed.map((label) => ({ did: "opened", label, appeared: 0 }));
+            why.display.rows = [...leftPressed.map((label) => ({ name: label, value: "pressed while looking", meta: "nothing new appeared", tone: "warn" })),
+              ...(why.display.rows || [])];
+          }
 
           respond(why);
           return;

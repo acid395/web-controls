@@ -1698,14 +1698,6 @@
   const offeredNow = (c) => currentRequestOf() === null
     || (!PART_OF_THE_PAGE.test(String(c.kind || "").toLowerCase())
       && (!c.mapChrome || ABOUT_THE_MAP_VIEW.test(currentRequestOf()) || namesWhole(c.label, currentRequestOf())));
-  // What a menu holds, by the menu's name, where the reader has looked inside.
-  function menuItems(label) {
-    const want = norm(label);
-    for (const [, d] of behindDoors) {
-      if (norm(d.label) === want) return { menu: d.label, items: d.items.map((it) => String(it.label || "").trim()).filter(Boolean) };
-    }
-    return { menu: null, items: [] };
-  }
   // The remembered menu a request names: every word of its name is in it.
   function menuNamedIn(text) {
     const said = ` ${norm(text).replace(/[^a-z0-9]+/g, " ")} `;
@@ -2195,8 +2187,18 @@
       if (obj instanceof Node || (depth > 0 && obj instanceof Window)) return;
       let keys = [];
       try { keys = Object.getOwnPropertyNames(obj); } catch (e) { return; }
+      // A getter on a prototype is for its instances: read on the prototype,
+      // the promise-valued ones (WritableStreamDefaultWriter.closed...)
+      // return a rejection the page's console shows as uncaught.
+      let proto = false;
+      try { proto = Object.prototype.hasOwnProperty.call(obj, "constructor") && typeof obj.constructor === "function" && obj.constructor.prototype === obj; } catch (e) { /* treat as an instance */ }
       for (const k of keys) {
         if (["self", "window", "top", "parent", "frames", "globalThis"].includes(k)) continue;
+        if (proto) {
+          let d;
+          try { d = Object.getOwnPropertyDescriptor(obj, k); } catch (e) { continue; }
+          if (!d || d.get) continue;
+        }
         let v;
         try { v = obj[k]; } catch (e) { continue; }
         scan(v, depth + 1);
@@ -4198,6 +4200,10 @@
     const out = [];
     const seen = new Set();
     const NAMES = /\b(layer|layers|menu|filter|filters|options|settings|more|panel|legend|tools|expand|show)\b/i;
+    // A name that starts with what it does is that action, not a way in:
+    // "Reset all filters" was pressed as a Filters door and cleared the form.
+    const ACTS = /^\W*(?:reset|clear|remove|delete|apply|save|submit|download|export|print|cancel|close|hide|undo|refresh|reload|update)\b/i;
+    const genericName = (label) => !!(label && NAMES.test(label) && !ACTS.test(label));
 
     // A panel named after its own subject. water.noaa.gov puts each layer
     // group behind a UIkit accordion whose title is the domain term itself -
@@ -4252,7 +4258,7 @@
       const says = expanded === "false" || (el.getAttribute && el.getAttribute("aria-haspopup"))
         || tagOf(el) === "summary" || accordion || section;
       const related = relatedTo(label);
-      if (!says && !related && !(label && NAMES.test(label))) continue;
+      if (!says && !related && !genericName(label)) continue;
       seen.add(el);
       out.push({
         label: (label || tagOf(el)).slice(0, 60),
@@ -4266,7 +4272,7 @@
         // "Layers", "Filters", "Options". Worth opening for anything,
         // where "Shortcuts" or "Forecasts and Outlooks" is worth opening
         // only if the instruction mentions it.
-        generic: !!(label && NAMES.test(label)),
+        generic: genericName(label),
         // One of a run of sections marked only by a chevron: worth trying in
         // turn when nothing named is found, and shut again if it held nothing.
         section: section || undefined,
@@ -5080,7 +5086,6 @@
   const GENERIC = {
     inventory,
     peekClosed,
-    menuItems,
     menuNamedIn,
     setRequest, cameSince,
     readPage,

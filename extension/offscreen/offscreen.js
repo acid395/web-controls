@@ -189,7 +189,6 @@ let engineReady = false; // a Promise can't be asked "are you resolved yet?" dir
 // the model whole. It is handed back the moment it has answered instead.
 const EMBED_MODEL_ID = "snowflake-arctic-embed-s-q0f32-MLC";
 let embedPromise = null;
-let embedReady = false;
 // Tried, not refused. Standing this down beside a large planner removed the
 // only thing that narrows a long page, and a 163-control page then went to
 // the 8B whole: forty-seven seconds and an unusable reply, which is worse
@@ -211,7 +210,7 @@ function getEmbedder(onProgress) {
       initProgressCallback: (report) => {
         if (onProgress) onProgress(report);
       },
-    }).then((engine) => { embedReady = true; return engine; });
+    });
   }
   return embedPromise;
 }
