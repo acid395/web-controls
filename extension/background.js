@@ -1,69 +1,29 @@
-/* background.js - the service worker.
+/* background.js - the service worker: the agent.
  *
- * Eight things live here:
- *   1. NAMED_MANIFESTS - sites with a real, hand-written manifest, checked
- *      first: USGS's state page, USGS's monitoring-location page (SITE),
- *      water.noaa.gov (NOAA), and weather.gov/forecastpoints (FCP), each via
- *      its own page/*-bundle.js (regenerated from the source manifest by
- *      scripts/build-bundles.js, not hand-edited). Anything else routes to
- *      the zero-manifest tier (page/generic-bundle.js, window.GENERIC)
- *      automatically - no per-site entry needed here at all. This is the
- *      actual generalization: adding a new GENERIC-eligible site used to
- *      mean editing this file *and* manifest.json's host_permissions, then
- *      reloading the extension. Now it means clicking "Enable on this site"
- *      in the popup once - see (3).
- *   2. invokeOnActiveTab(fn, args) - checks the site is actually permitted
- *      (chrome.permissions.contains, not just "did we hardcode a route for
- *      it"), injects the bridge + whichever bundle applies, calls
- *      <fn>(...args) on the real page, returns the result. Proven live on
- *      USGS, Drought.gov, EPA, and the National Water Dashboard.
- *   3. planTool(instruction) - a stub stand-in for an LLM, USGS-route only
- *      for now. Plain keyword matching, not a model. It exists to prove
- *      the *shape* of the loop (typed instruction -> a tool call gets
- *      picked -> it actually runs) without needing an API key or spending
- *      anything.
- *   4. ensureOffscreenDocument() - a service worker has no WebGPU access at
- *      all, so the actual WebLLM engine can't run here. It runs in
- *      offscreen/offscreen.js instead, inside a hidden document this
- *      function creates on demand, the one context in an extension that
- *      does have WebGPU. Confirmed working live: model loads, runs, answers.
- *   5. llmPing relay - forwards a test prompt to the offscreen document and
- *      back. Confirmed working. Not tool-calling, just proves the model
- *      loads and answers at all.
- *   6. TOOL_DEFS + llmPlan - WebLLM's version of the real thing, using the
- *      offscreen document. Requires a real (large) one-time model download
- *      and WebGPU. Confirmed loading and answering; tool-calling itself
- *      still mid-test as of this writing.
- *   7. (removed) A hosted model - Gemini, behind a user-supplied key - once
- *      sat beside the local one as a second path to the same problem. It is
- *      gone: every decision comes from WebLLM in the offscreen document, so
- *      nothing here depends on a key, an account, or a request leaving the
- *      machine. What that costs is a model download and seconds per step,
- *      which is the honest price of running locally.
- *   8. smartAsk - the actual intended default: try the free, instant
- *      planTool() stub first; only reach for WebLLM if that didn't match,
- *      and only if it has actually finished loading (checked via
- *      offscreen.js's llmStatus, not assumed) - never a silent multi-minute
- *      wait a user didn't ask for. This is the answer to the real tension
- *      in this project's goal: fully local and free, but also easy to use
- *      from the first click, not just eventually. Untested live.
+ * - NAMED_MANIFESTS: hand-written manifests for USGS's state and site pages,
+ *   water.noaa.gov and weather.gov/forecastpoints (page/*-bundle.js, generated
+ *   by scripts/build-bundles.js). Every other site gets page/generic-bundle.js
+ *   (window.GENERIC) once the user clicks "Enable on this site".
+ * - invokeOnActiveTab(fn, args): checks the site is permitted, injects the
+ *   bridge and the bundle, and calls fn on the page.
+ * - Fast paths (planTool, planDataTool): keyword planners that need no model.
+ * - Data tools: fetches from public USGS, NWS and NOAA APIs.
+ * - The local model (WebLLM): runs in the side panel when it is open, else in
+ *   an offscreen document, since a service worker has no WebGPU.
+ * - smartAsk: fast paths first, the model only when they do not fit and it is
+ *   loaded. Nothing here needs a key or sends a request off the machine except
+ *   to the public agency APIs.
  */
 
-// env-vocab.js lives one directory above extension/ in the source repo -
-// extensions can only load files packaged inside their own directory (the
-// same reason page/usgs-bundle.js exists as a copy of web-controls.js
-// rather than an import), so extension/lib/env-vocab.js is a generated copy
-// (see scripts/build-bundles.js), with window.ENV_VOCAB's assignment
-// rewritten to globalThis.ENV_VOCAB since a service worker has no `window`.
+// extension/lib/env-vocab.js is a generated copy of ../env-vocab.js (an
+// extension can only load its own files), with window.ENV_VOCAB rewritten to
+// globalThis.ENV_VOCAB since a service worker has no window.
 importScripts("lib/models.js");
 importScripts("lib/step-prompt.js");
 importScripts("lib/env-vocab.js");
 
-// Every ask and its result is logged to the service worker console, which is
-// where anyone debugging an install is told to look. Tests silence it by
-// setting this, rather than by replacing console.log - doing that meant a
-// run which ended mid-section printed its summary into a no-op and looked
-// like it had simply stopped.
+// Asks and results are logged to the service worker console. Tests silence
+// this with __wcQuiet rather than by replacing console.log.
 const debugLog = (...args) => { if (!globalThis.__wcQuiet) console.log(...args); };
 
 const NAMED_MANIFESTS = [
@@ -94,25 +54,16 @@ function originPatternFor(url) {
 }
 
 async function ensureInjected(tabId, bundle) {
-  // isolated world first (the relay), then the page's own world (WC + the
-  // manifest that bundle exposes). Re-injecting on every call is wasteful
-  // but simple and safe for a proof of concept: both files guard against
-  // installing duplicate listeners.
+  // The isolated-world relay first, then the page-world bundle. Re-injecting on
+  // every call is safe: both files guard against duplicate listeners.
   await chrome.scripting.executeScript({
     target: { tabId },
     files: ["content/bridge.js"],
   });
-  // GENERIC goes in alongside any named manifest, never instead of it. A
-  // hand-written manifest only covers the controls someone thought to map;
-  // inventory()/click() cover everything else on the page, which is how a
-  // USGS or NOAA page can still answer "click weekly average". The shared
-  // bridge resolves a call against whichever global owns the function, named
-  // manifests first, so the two coexist rather than compete.
-  // feed-capture first: it patches fetch/XHR, and anything the bundles do
-  // afterwards should be visible to it. On an already-loaded page this is
-  // too late to have caught the page's own startup requests - that is what
-  // the document_start registration below is for - but it catches anything
-  // the page fetches from here on.
+  // GENERIC always goes in beside a named manifest: the manifest covers what was
+  // mapped, GENERIC everything else, and the bridge asks the named one first.
+  // feed-capture goes first so it sees the bundles' requests; the page's startup
+  // requests are caught by the document_start registration below.
   const files = bundle === GENERIC_BUNDLE
     ? [FEED_CAPTURE, bundle]
     : [FEED_CAPTURE, bundle, GENERIC_BUNDLE];
@@ -123,23 +74,12 @@ async function ensureInjected(tabId, bundle) {
   });
 }
 
-// Publishing this route's verified tools onto the page, so the site becomes
-// usable by any agent that speaks WebMCP - without the site implementing a
-// line of it.
-//
-// This is also what makes the feature testable on a real site. Consuming
-// needs a page that declares tools, and no live site does yet, so that half
-// can only be exercised against a page written for the purpose. Publishing
-// needs nothing from anybody: it runs on water.noaa.gov as it stands.
-//
-// Best-effort by design. A browser without navigator.modelContext returns a
-// count of zero and the extension carries on exactly as before - nothing
-// above this depends on it having worked.
+// Publishes this route's verified tools on the page through WebMCP
+// (navigator.modelContext), so any agent can use the site. Best effort: without
+// modelContext it publishes nothing and nothing depends on it.
 async function publishTools(routeGlobal, tabId) {
-  // Two sources, and the order matters. A hand-written manifest was verified
-  // against the real site, so its tools go first and own their names. The
-  // page's own controls fill in everything nobody thought to map - which on
-  // an unmapped site is all of it.
+  // A hand-written manifest's tools go first and own their names; the page's
+  // own controls fill in the rest.
   const defs = (TOOL_DEFS[routeGlobal] || [])
     .filter((d) => !d.run && d.fn && !needsRealSelector(d))
     .map((d) => ({ name: d.name, fn: d.fn, argOrder: d.argOrder || [], description: d.description, parameters: d.parameters }));
@@ -162,25 +102,16 @@ async function publishTools(routeGlobal, tabId) {
   };
 }
 
-// Parked, with the code intact. Publishing derived tools to modelContext
-// works and is tested, but nothing consumes it: no site declares tools of its
-// own, and no agent on Chrome reads what we publish. It was a claim rather
-// than a capability, and the local model now plans directly against the same
-// derived tools without the protocol in between.
-//
-// Left switchable rather than deleted, because the moment a consumer exists
-// this is a one-line change and the measurements taken through it should stay
-// reproducible. The content script guards itself on the same flag.
+// Parked: publishing works and is tested, but nothing consumes it yet. Kept
+// behind a flag so it is a one-line change when a consumer exists; the content
+// script checks the same flag.
 const PUBLISH_WEBMCP = false;
 
-// Publishing has to happen without anybody asking, or a site is only
-// agent-usable once a human has opened this panel on it - which defeats the
-// point. Every page load on an origin already granted gets the bundles and
-// the tools, whether or not the panel is ever opened.
+// Publishing happens on every page load of a granted origin, not only when the
+// panel is open, or a site would only be agent-usable after a human opened it.
 const PUBLISHED_RECENTLY = new Map();
 
-// Publishing is idempotent but not free. Guarded by the same map the page-load
-// path uses, so a page is published to once however it is reached.
+// Idempotent but not free: one publish per page, however it is reached.
 async function publishOnce(tabId, routeGlobal) {
   const [tab] = tabId ? [{ id: tabId }] : await askTabQuery();
   if (!tab || !tab.id) return;
@@ -195,9 +126,7 @@ async function autoPublish(tabId, url) {
   if (!url || !/^https?:/.test(url)) return;
   const pattern = originPatternFor(url);
   if (!pattern) return;
-  // Never prompt from here. An origin the user has not granted is simply
-  // left alone - a permission prompt nobody asked for is worse than a site
-  // that is not yet agent-usable.
+  // Never prompts: an origin the user has not granted is left alone.
   const granted = await chrome.permissions.contains({ origins: [pattern] }).catch(() => false);
   if (!granted) return;
   const last = PUBLISHED_RECENTLY.get(tabId);
@@ -211,14 +140,9 @@ async function autoPublish(tabId, url) {
   } catch (e) { /* a page that cannot be injected is not an error worth raising */ }
 }
 
-// Guarded. A listener registered against an API this browser does not have
-// throws at the top level of the service worker, which kills the worker
-// outright - every ask then fails with no error anyone can see, which is the
-// single worst failure this extension has.
-// Only while publishing is on. Otherwise every page load in every tab woke
-// the worker, and on an enabled site injected the page bundle and called
-// mcpRegister - which does nothing in a browser without modelContext - for
-// a feature parked behind PUBLISH_WEBMCP.
+// Guarded: a listener on an API this browser lacks would throw at the top
+// level and kill the worker. Only while publishing is on, so page loads do not
+// wake the worker for a parked feature.
 if (PUBLISH_WEBMCP && chrome.tabs && chrome.tabs.onUpdated) {
   chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
     if (info.status === "complete" && tab && tab.url) autoPublish(tabId, tab.url);
@@ -228,10 +152,8 @@ if (chrome.tabs && chrome.tabs.onRemoved) {
   chrome.tabs.onRemoved.addListener((tabId) => PUBLISHED_RECENTLY.delete(tabId));
 }
 
-// A chart asks for its data while the page loads, so an interceptor injected
-// when someone finally types a question has already missed it. Registering
-// feed-capture as a document_start content script means an enabled site is
-// captured from its next load onward, without needing the popup open.
+// Charts request their data while the page loads, before anyone asks, so
+// feed-capture is registered at document_start on enabled sites.
 async function registerFeedCapture() {
   try {
     const granted = await chrome.permissions.getAll();
@@ -249,12 +171,8 @@ async function registerFeedCapture() {
       world: "MAIN",
       allFrames: false,
     }, {
-      // Publishing, on the page, without the service worker in the loop.
-      // It ran through tabs.onUpdated and a message round trip, so a site
-      // became agent-usable only once three separate things had gone right.
-      // At document_end in the MAIN world it needs none of them - and it
-      // costs nothing where the browser has no modelContext, because the
-      // script checks for that before walking anything.
+      // Publishing runs in the page at document_end, in the MAIN world, without the
+      // worker; it returns at once where the browser has no modelContext.
       id: PUBLISH_TOOLS_ID,
       matches: origins,
       js: [GENERIC_BUNDLE, PUBLISH_TOOLS],
@@ -262,21 +180,16 @@ async function registerFeedCapture() {
       world: "MAIN",
       allFrames: false,
     }];
-    // The page bundle is 180 KB, parsed on every page load of every enabled
-    // site, for publish-tools.js to return on its first line while
-    // publishing is parked. The bundle is injected when somebody asks.
+    // The 180 KB page bundle is not registered while publishing is parked; it is
+    // injected when somebody asks.
     await chrome.scripting.registerContentScripts(PUBLISH_WEBMCP ? scripts : scripts.slice(0, 1));
   } catch (e) {
-    // Registration is an enhancement: without it capture still works for
-    // requests made after an ask, just not for the page's startup load.
+    // Optional: without it, capture still works for requests made after an ask.
     console.log("[feed-capture] could not register at document_start:", String((e && e.message) || e));
   }
 }
-// Clicking the toolbar icon opens the side panel rather than a popup. A
-// popup is destroyed the moment it loses focus - clicking the page, another
-// tab - which is the constraint the ask-history mechanism exists to work
-// around. A panel stays open beside the page, so a slow answer has somewhere
-// to land and the page can be watched while it changes.
+// The toolbar icon opens the side panel, not a popup: a popup closes when it
+// loses focus, while a panel stays beside the page for slow answers.
 chrome.runtime.onInstalled.addListener(() => {
   if (!chrome.sidePanel) return;
   chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true })
@@ -288,8 +201,8 @@ chrome.runtime.onInstalled.addListener(registerFeedCapture);
 chrome.permissions.onAdded.addListener(registerFeedCapture);
 chrome.permissions.onRemoved.addListener(registerFeedCapture);
 
-// The same call, aimed at a named tab rather than whichever is in front -
-// autopublishing runs on a page load that may not be the active tab.
+// Like invokeOnActiveTab, but for a given tab (publishing runs on page loads
+// that may not be in front).
 async function invokeOnTab(tabId, fn, args) {
   const tab = await chrome.tabs.get(tabId);
   if (!tab || !tab.url) throw new Error("no such tab");
@@ -303,21 +216,13 @@ async function invokeOnTab(tabId, fn, args) {
   return { ...result, calledOn: route.global };
 }
 
-// The tab the last call reached, for when the active one cannot be found.
-// "Which reservoirs affect low flow at this site" failed forty-eight seconds
-// in with "no active tab": focus had moved to another window mid-run, so
-// "the active tab of the current window" named nothing - while the page the
-// run had been working on all along was still open. Only that tab, never
-// some other window's: acting on a different site would be worse than
-// failing.
+// The tab the last call reached, used when there is no active tab (focus moved
+// to another window mid-ask). Never another window's tab: acting on a
+// different site is worse than failing.
 let lastPageTabId = null;
 /* The tab an ask works on: the one it began on, wherever the person goes
- * meanwhile. Each step asked which tab was in front, so switching tabs
- * during a request sent its next press to the other site - and diffed two
- * different pages as a change. A tab the ask's own tab opens is followed,
- * as a link that opens a new tab is followed by a person; a tab that has
- * gone is replaced by whichever is in front, as before. Outside an ask,
- * the tab in front.
+ * meanwhile. A tab it opens itself is followed; if its tab has closed, the tab
+ * in front is used. Outside an ask, the tab in front.
  */
 async function askTabQuery() {
   const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -327,13 +232,9 @@ async function askTabQuery() {
   const tab = await chrome.tabs.get(pinned).catch(() => null);
   return [tab || active];
 }
-/* Stopping a request.
- *
- * The person asked for something and changed their mind. The answer to the
- * request is sent at once - "Cancelled" - so the panel or widget is free
- * straight away; what is already running finishes its current press, and
- * nothing after it touches the page or asks the model. What was already done
- * on the page stays done: undoing it would be a second request nobody made.
+/* Cancelling: the request is answered "Cancelled" at once; the current press
+ * finishes and nothing after it touches the page or the model. What was
+ * already done stays done.
  */
 let activeAsk = null;
 const liveAsks = new Map();
@@ -345,8 +246,7 @@ function whenAskCancelled() {
   return new Promise((r) => a.wakers.push(r));
 }
 const raceCancel = (p) => Promise.race([p, whenAskCancelled().then(() => ({ ok: false, error: "cancelled" }))]);
-// Reads stay open after a cancel - the panel still needs to describe the
-// page - but nothing that acts on it.
+// Reads still work after a cancel (the panel describes the page); actions do not.
 const READS_ONLY = /^(?:inventory|pageSignature|signatureDiff|readPage|readControl|busyNow|disclosures|capturedSeries|findPassages)$/;
 
 async function invokeOnActiveTab(fn, args) {
@@ -358,8 +258,7 @@ async function invokeOnActiveTab(fn, args) {
   }
   if (!tab || !tab.id || !tab.url) throw new Error("no active tab");
   lastPageTabId = tab.id;
-  // Pages Chrome closes to every extension. Asked of one, the permission
-  // check threw "Invalid url pattern" at the person, which says nothing.
+  // Pages Chrome closes to every extension, refused with a plain message.
   if (CLOSED_TO_EXTENSIONS.test(tab.url)) {
     throw new Error("Chrome does not let extensions work on this page - browser pages, the Chrome Web Store and the PDF viewer are closed to them. Try it on a website.");
   }
@@ -378,10 +277,8 @@ async function invokeOnActiveTab(fn, args) {
   try {
     result = await chrome.tabs.sendMessage(tab.id, { type: "call", fn, args });
   } catch (e) {
-    // The call arrived and the page went away before it could answer: a
-    // press that navigated, which is the press working. It surfaced as
-    // "That did not work". Only for an action - a read that loses its page
-    // has not read anything.
+    // The page went away before answering: an action that navigated, which is the
+    // action working. A read that loses its page has read nothing.
     if (!READS_ONLY.test(String(fn || "")) && /message (?:channel|port) closed before a response/i.test(String((e && e.message) || e))) {
       debugLog(`[page] ${fn}: the page unloaded as it ran`);
       return { ok: true, result: { navigated: true, note: "the page moved on as this ran" }, calledOn: route.global };
@@ -390,17 +287,13 @@ async function invokeOnActiveTab(fn, args) {
   }
   const tookMs = Date.now() - sentAt;
   if (tookMs > 2000) debugLog(`[page] ${fn} took ${tookMs}ms`);
-  // What an action reported, beside what it was asked: a press said to have
-  // changed nothing is otherwise only visible as its consequences.
+  // Traces what an action reported alongside what it was asked.
   if (globalThis.__wcTrace && !READS_ONLY.test(String(fn || ""))) debugLog(`[page] ${fn} -> ${JSON.stringify(result && result.result !== undefined ? result.result : result).slice(0, 600)}`);
   return { ...result, calledOn: route.global }; // which manifest actually ran, for the popup log
 }
 
-// Stub planner: instruction text -> { fn, args } on the USGS manifest, or
-// null if nothing matched. Ordered rules, first match wins. Nowhere near
-// what a real model would handle (no real language understanding, no
-// argument extraction beyond what's baked into each rule), but it proves
-// the loop end to end with zero cost and zero external dependency.
+// Keyword planner: instruction -> { fn, args } on the USGS manifest, or null.
+// Ordered rules, first match wins.
 const PLANNER_RULES = [
   { test: /gage height|gauge height|\bstage\b/i, fn: "setParameter", args: ["gage height"] },
   { test: /discharge|streamflow|\bflow\b/i, fn: "setParameter", args: ["discharge"] },
@@ -415,11 +308,9 @@ const PLANNER_RULES = [
 ];
 
 function planTool(instruction) {
-  // "select Alaska" / "switch to Montana" - the state name is the argument,
-  // which the static rules below can't express. Checked first because
-  // "show Texas" would otherwise fall into the getState catch-all rule.
-  // planDataTool has already run by this point and claimed anything that
-  // named a measurement too, so a bare state here means navigation.
+  // "select Alaska": the state is the argument. Checked before the catch-all
+  // getState rule; planDataTool has already claimed anything naming a
+  // measurement, so a bare state here means navigation.
   if (/\b(?:select|switch|go|change|jump|view|show|open)\b/i.test(instruction)) {
     const target = findStateInText(instruction);
     if (target) return { fn: "selectState", args: [target.name] };
@@ -430,17 +321,12 @@ function planTool(instruction) {
   return null;
 }
 
-// The data-tool equivalent of planTool: recognizes a question like "what's
-// the gage height in Alaska" with no model at all, which matters because this
-// is the tier that works on every machine regardless of GPU or download.
-// Heuristic, deliberately: naming BOTH a state and a measurement is a strong
-// signal of a data question, since control instructions ("select Alaska",
-// "set the parameter to gage height") almost never mention both at once.
-// Anything subtler is what the model tier is for.
-// Words that carry no location information, so whatever survives them is
-// probably the river or place the person actually named.
-// Filler words that are also found inside real place names, kept when the
-// word before them is not itself filler.
+// planDataTool: answers "what's the gage height in Alaska" with no model.
+// Naming both a state and a measurement marks a data question; control
+// instructions rarely name both.
+// PLACE_FILLER: words with no location in them, so what survives is the place.
+// NAMEABLE_FILLER: filler that can also be part of a place name ("Pine
+// Level"), kept when the word before it is not filler.
 const NAMEABLE_FILLER = new Set(["level", "levels", "depth", "rate", "site", "station"]);
 
 const PLACE_FILLER = new Set([
@@ -457,36 +343,23 @@ const PLACE_FILLER = new Set([
   "weather", "climate", "outside", "air", "currently", "conditions",
   "windy", "hot", "cold", "humid", "warm", "cool", "it", "is", "how",
   "temperature", "temp", "humidity", "wind", "pressure", "dewpoint",
-  // Time and statistic words. "Milwaukee weekly temperature average" was
-  // taking "weekly" as the place and reporting the centre of Wisconsin.
+  // Time and statistic words ("weekly" is not a place).
   "weekly", "daily", "monthly", "hourly", "yearly", "annual", "annually",
   "week", "weeks", "month", "months", "year", "years", "day", "days",
   "over", "during", "since", "ago", "night", "nights", "tonight", "tomorrow",
   "yesterday", "monday", "tuesday", "wednesday", "thursday", "friday",
   "saturday", "sunday", "weekend", "next", "this", "last", "past", "coming",
-  // Dates. "max temperature of hermantown mn on tuesday sep 15" was taking
-  // "hermantown sep 15" as the place, which matched no table row and no
-  // gauge, so it fell through to the agency and answered from the state
-  // centre while the town's row sat on screen.
+  // Dates, so "hermantown on tuesday sep 15" keeps only the town.
   "jan", "january", "feb", "february", "mar", "march", "apr", "april", "may",
   "jun", "june", "jul", "july", "aug", "august", "sep", "sept", "september",
   "oct", "october", "nov", "november", "dec", "december", "am", "pm",
-  // Measures of distance and degree, asked about a river rather than naming
-  // one. "How far is the river below flood stage" searched the country for
-  // a gauge called "far river" and never reached the flood stages the page
-  // had already downloaded. Only these two: the list also strips words
-  // before a question is matched to a table's columns, and "full" there is
-  // the column "Percent Full" in "how full is lake conroe".
+  // "how far is the river below flood stage" names no river. Only these two:
+  // the list is also used on table columns, where "full" is "Percent Full".
   "far", "close",
 ]);
 
-// Pulls the place out of an instruction by elimination: strip the parts we
-// positively identified (the state, the measurement) and the filler, and
-// whatever meaningful words remain are the river or town being asked about.
-// "gage height in wyoming at big sandy river" -> "big sandy river", which is
-// exactly what USGS's gauge names contain, so it works as a name filter.
-// Whether a phrase names the kind of thing a gauge sits on. A national
-// search by name has nothing else to go on.
+// Whether a phrase names the kind of thing a gauge sits on: a national search
+// by name has nothing else to go on.
 function namesAWaterbodyKind(place) {
   const words = String(place || "").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
   return words.some((w) => WATERBODY_GENERICS.has(w));
@@ -494,10 +367,8 @@ function namesAWaterbodyKind(place) {
 
 function extractPlaceHint(instruction, { stateMatched, parameterMatched, cityMatched } = {}) {
   let t = (instruction || "").toLowerCase();
-  // "Boise River" is a river, not the city of Boise. Stripping the recognised
-  // name out of a waterbody named after it leaves "river", which finds
-  // nothing. Applies to whichever field matched it - a city often supplies
-  // the state, in which case it is stripped as the state instead.
+  // "Boise River" is a river, not the city: a recognised name followed by a
+  // waterbody word stays in the place.
   const namesAWaterbody = (phrase) => phrase && new RegExp(
     "\\b" + String(phrase).replace(/[.*+?^${}()|[\]\\]/g, "\\$&") +
     "\\s+(river|creek|lake|bay|slough|fork|bayou|reservoir|brook|run)\\b", "i").test(t);
@@ -507,29 +378,16 @@ function extractPlaceHint(instruction, { stateMatched, parameterMatched, cityMat
     if (!phrase) continue;
     t = t.replace(new RegExp(`\\b${phrase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "g"), " ");
   }
-  // Only words following a locational preposition count as a place. Without
-  // this, leftover instruction words became one: "set the parameter to gage
-  // height" searched the country for a river called "parameter", and "what is
-  // the current state" for one called "state" - both control instructions
-  // turned into data queries. "at big sandy river" is a place; "to gage
-  // height" is not.
+  // Only words after a locational preposition count as a place, so "set the
+  // parameter to gage height" does not search for a river called "parameter".
   let tail = t.match(/\b(?:at|in|on|near|along|around|for|of)\s+(.+)$/);
   if (!tail) {
-    // A waterbody names itself. "North Fork Elkhorn River discharge" carries
-    // no preposition, and requiring one meant the most natural way anybody
-    // names a river resolved to no place at all - the question then fell
-    // past the data planner entirely and came back as an offer to click an
-    // unrelated link.
-    //
-    // Safe because it needs an actual waterbody word: "set the parameter to
-    // gage height" has none, so the rule that stops "parameter" becoming a
-    // river still holds.
+    // Or a phrase ending in a waterbody word, which names itself ("North Fork
+    // Elkhorn River discharge" has no preposition).
     const named = Array.from(WATERBODY_GENERICS)
       .filter((w) => w.length > 3 && !["the", "near", "above", "below"].includes(w))
       .map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-    // Greedy to the LAST waterbody word, not the first: "north fork elkhorn
-    // river" is one name, and stopping at "fork" searched for a river called
-    // North Fork.
+    // Greedy to the last waterbody word: "north fork elkhorn river" is one name.
     const wb = t.match(new RegExp(`\\b([a-z0-9'\\- ]*\\b(?:${named.join("|")}))\\b`));
     if (!wb) return null;
     tail = [wb[0], wb[1]];
@@ -537,34 +395,17 @@ function extractPlaceHint(instruction, { stateMatched, parameterMatched, cityMat
   const raw = tail[1].split(/[^a-z0-9]+/).filter(Boolean);
   const words = raw.filter((w, i) => {
     if (w.length <= 1 || /^\d+$/.test(w)) return false;
-    // A command is not part of a name. "Graph the stream water level
-    // elevation above NAVD 1988" has a waterbody word in it, so everything
-    // before "stream" was taken as the place, and the country was searched
-    // for a gauge called "graph stream" instead of graphing anything.
+    // A command is not part of a name ("graph the stream water level").
     if (verbFamily(w) || CONTROL_VERB.test(w) || /^(graph|plot|chart)$/.test(w)) return false;
     if (!PLACE_FILLER.has(w)) return true;
-    // A measurement noun can also be half a town's name. "Pine Level, NC" is
-    // a place; "water level" is a reading. What separates them is what comes
-    // before: an ordinary word makes it a name, a measurement word does not.
-    // Dropping it turned Pine Level into Pine and searched for the wrong town.
+    // A measurement noun after an ordinary word is part of a name ("Pine Level,
+    // NC"); after a measurement word it is a reading ("water level").
     return NAMEABLE_FILLER.has(w) && i > 0 && !PLACE_FILLER.has(raw[i - 1]);
   });
   if (!words.length) return null;
-  /* A place has to look like a name.
-   *
-   * On water.noaa.gov, "how to stay safe in a flood" became a search for
-   * gauges named flood and returned fourteen of them - FLOOD BROOK NEAR
-   * LONDONDERRY, FLOOD CONTROL STATION C-4/6.5 - to somebody asking how to
-   * stay safe. "Notify me when the river rises" became a search for a place
-   * called "notify when river". Both got there honestly: the first has a
-   * locational preposition in front of it, the second contains a waterbody
-   * word, and those are the two ways in.
-   *
-   * What neither has is a name. Every word in them is either the domain's
-   * own noun - flood, river, water - or a word out of the request itself.
-   * A real place carries something distinctive: Potomac, Londonderry, Big
-   * Sandy. So one word has to be neither generic nor grammar, and where
-   * none is, this was never a place and the question belongs to the page.
+  /* A place has to look like a name: at least one word that is neither the
+   * domain's own noun (flood, river, water) nor grammar. "how to stay safe in a
+   * flood" is a question for the page, not a gauge search.
    */
   const GENERIC_WATER = new Set([...WATERBODY_GENERICS,
     "flood", "flooding", "water", "waters", "rain", "rainfall", "snow", "ice",
@@ -576,16 +417,11 @@ function extractPlaceHint(instruction, { stateMatched, parameterMatched, cityMat
   return words.join(" ");
 }
 
-// Which kind of measurement a bare word like "temperature" means depends on
-// the page you're asking from: on weather.gov it's the air, on a USGS gauge
-// page it's the water. env-vocab lists "temperature" and "temp" as water
-// synonyms because it was written for USGS, which is right there and wrong on
-// a forecast site - so the route settles it rather than the word alone.
+// A bare "temperature" means water on a water route and air elsewhere; the
+// route decides, not the word.
 const WATER_ROUTES = new Set(["USGS", "SITE", "NOAA"]);
 
 // How far back a question reaches, in days, or null if it is about now.
-// Water questions about the past were refused outright while weather answered
-// them from its forecast.
 const HISTORY_UNIT_DAYS = { day: 1, week: 7, month: 30, year: 365 };
 
 function historySpan(text) {
@@ -608,76 +444,46 @@ function planDataTool(instruction, route) {
     || (bareTemperature && !WATER_ROUTES.has(routeGlobal));
 
   let city = findCityInText(text);
-  // "the Columbia River" is not in Columbia, SC: a city name that begins a
-  // waterbody's name does not say which state to search.
+  // "the Columbia River" is not in Columbia, SC: a city that begins a
+  // waterbody's name does not set the state.
   if (city) {
     const esc = String(city.matched).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     if (new RegExp(`\\b${esc}\\s+(?:river|creek|lake|bay|slough|fork|bayou|reservoir|brook|run)\\b`, "i").test(text)) city = null;
   }
   const namedState = findStateInText(text);
-  // "Kansas City" is in Missouri, not Kansas, and "Oklahoma City" is its own
-  // place - when the city name contains the state name, the longer match is
-  // the one that was meant, so the city wins. Otherwise an explicit state
-  // wins, since "omaha, iowa" is the asker's call to make.
+  // When the city contains the state's name ("Kansas City"), the city wins;
+  // otherwise an explicit state does ("omaha, iowa").
   const cityOverridesState = city && namedState && city.matched.includes(namedState.matched);
   const state = cityOverridesState
     ? { name: city.city, code: city.code, matched: city.matched }
     : namedState || (city && { name: city.city, code: city.code, matched: city.matched });
   if (!state) {
-    // Every one of these APIs is state-scoped, so a river with no state can't
-    // be looked up - USGS has no national name search. Recognizing that the
-    // question was well-formed but under-specified lets smartAsk ask for the
-    // missing piece instead of reporting a flat failure.
-    // A named river with no state used to be a dead end. USGS can be asked
-    // where its own gauges are, which beats any hand-kept place table, so
-    // this is answerable after all - and often without needing the state.
+    // No state: these APIs are state-scoped, but USGS can say where its gauges
+    // are, so a named river is still answerable.
     const parameter = findParameterInText(text);
     const place = extractPlaceHint(text, { parameterMatched: parameter && parameter.matched });
     if (!place) return null;
-    /* With no state, this searches every gauge in the country by name - and
-     * a name is the only thing keeping that honest.
-     *
-     * "Conditions for flying" came back as FLYING H RANCH PUMPING PLANT NR
-     * HAMMETT ID and three more; "alerts on my phone" as AIRPORT WASH TRIB
-     * AT CELL PHONE LOT AT TUCSON, AZ. Both got here through the locational
-     * preposition - "for flying", "on my phone" - which will take whatever
-     * word follows it, and neither word is disqualified by being a
-     * hydrology noun or a verb, so the guard above let them through.
-     *
-     * USGS names its gauges after what they sit on, so a request that means
-     * a gauge says so: river, creek, lake, bayou, fork. Requiring one is
-     * what separates "the potomac river" from "my phone", and it is the
-     * same convention this file already relies on to find a waterbody
-     * without a preposition at all.
+    /* With no state this searches every gauge in the country by name, so the
+     * place must name a waterbody (river, creek, lake...): USGS names gauges after
+     * what they sit on, and "for flying" or "on my phone" must not match.
      */
 
-
-    // Checked here too: a question naming only a river has no state, and
-    // returned from this branch before ever reaching the check below.
+    // Checked here too: a river-only question returns from this branch.
     const pastHere = historySpan(text);
     if (pastHere && parameter) {
       return { name: "waterHistory", args: { place, parameter: parameter.canonical, days: pastHere } };
     }
 
-    // A weather question about an unrecognized place stays a weather
-    // question - weatherConditions resolves the state from the place itself
-    // rather than falling back to water data for want of a state.
-    //
-    // The time has to survive too. Dropping it here meant "min temperature of
-    // hermantown on wednesday" lost the day, and a table lookup then read
-    // whichever column came first - yesterday's.
+    // A weather question about an unknown place stays a weather question
+    // (weatherConditions resolves the place), and keeps its day.
     if (wantsWeather) {
       const when = forecastWhen(text);
       return when
         ? { name: "weatherForecast", args: { place, when } }
         : { name: "weatherConditions", args: { place } };
     }
-    // Only this one. Weather resolves a place itself and a history lookup
-    // already has a parameter to anchor it; it is the national search by
-    // gauge name that has nothing but the name, so it is the one that needs
-    // the name to be of a waterbody. Guarding the whole branch instead
-    // broke "min temperature of hermantown on wednesday", which is a town
-    // and a weather question and no kind of river.
+    // Only the national search by gauge name needs a waterbody word; weather and
+    // history lookups have other anchors.
     if (!namesAWaterbodyKind(place)) return null;
     return {
       name: "waterFindGauges",
@@ -685,10 +491,8 @@ function planDataTool(instruction, route) {
     };
   }
 
-  // Order matters: "near flood stage" contains "stage", which is also a
-  // gage-height synonym, so flooding has to be checked before parameters.
-  // Always the code, never the display name - a city-derived "state" carries
-  // the city's own name, which resolveStateCode would reject.
+  // Flooding before parameters: "near flood stage" contains "stage". Always the
+  // state code: a city-derived state carries the city's name.
   if (/\balerts?\b|\bwarnings?\b|\bwatch(es)?\b|\badvisor(y|ies)\b/i.test(text)) {
     return { name: "waterAlerts", args: { state: state.code, floodOnly: /flood/i.test(text) } };
   }
@@ -697,18 +501,11 @@ function planDataTool(instruction, route) {
   }
 
   // Weather before water: "air temperature" and "water temperature" share a
-  // word, and humidity/wind/pressure have no water equivalent at all, so the
-  // weather cues have to be checked first or they'd resolve to a water
-  // parameter or to nothing.
-  //
-  // A bare "temperature", qualified by neither "air" nor "water", is decided
-  // by where it was asked: a water page means the water, anywhere else means
-  // the air, which is what the word means in ordinary use.
+  // word, and humidity, wind and pressure have no water meaning. A bare
+  // "temperature" follows the page: water on a water page, air elsewhere.
   if (wantsWeather) {
-    // The city wins over the leftovers, not the other way round: when a city
-    // supplied the state, its own name is stripped as the state, so whatever
-    // survives is usually a stray word ("weekly"), and preferring it lost
-    // Milwaukee entirely.
+    // When a city supplied the state, the city wins over leftover words
+    // ("weekly").
     const placeHint = extractPlaceHint(text, {
       stateMatched: state.matched,
       cityMatched: city && city.matched,
@@ -726,10 +523,8 @@ function planDataTool(instruction, route) {
   const parameter = findParameterInText(text);
   if (!parameter) return null;
 
-  // Strip the city as it was actually typed - which may be misspelled - so a
-  // typo can't survive into the filter. What's left is any further place
-  // detail ("big sandy river"); if nothing is, the city's correct spelling
-  // is the filter, since that's the form gauge names actually use.
+  // Strip the city as typed (possibly misspelled); with nothing else left, the
+  // city's correct spelling is the filter, since gauge names use it.
   let place = extractPlaceHint(text, {
     stateMatched: state.matched,
     parameterMatched: parameter.matched,
@@ -741,9 +536,7 @@ function planDataTool(instruction, route) {
   if (past && place) {
     return { name: "waterHistory", args: { place, parameter: parameter.canonical, days: past } };
   }
-  // A named river beats a city: "gage height in wyoming at big sandy river"
-  // is asking about that river, not about Wyoming generally. Falls back to
-  // statewide if the name matches no gauge.
+  // A named river beats a city; falls back to statewide if no gauge matches.
 
   return {
     name: "waterCurrentConditions",
@@ -755,14 +548,9 @@ function planDataTool(instruction, route) {
   };
 }
 
-// Real tool definitions for the WebLLM planner, one set per route. Same
-// tools and descriptions as webmcp-register.js's navigator.modelContext
-// versions, reshaped for WebLLM's OpenAI-compatible function-calling format
-// (type: "function", function: {name, description, parameters}) instead of
-// the W3C draft's shape - same underlying schemas either way. argOrder maps
-// the named arguments a tool-calling model returns (an object, since that's
-// what JSON Schema properties describe) back to the positional array
-// invokeOnActiveTab/the page bridge actually expects.
+// Tool definitions for the model, one set per route, in WebLLM's
+// OpenAI-style function format. argOrder maps the model's named arguments to
+// the positional array the page bridge expects.
 const TOOL_DEFS = {
   USGS: [
     {
@@ -1194,8 +982,8 @@ const TOOL_DEFS = {
       parameters: { type: "object", properties: { selector: { type: "string" } }, required: ["selector"] },
     },
     {
-      // submitWhenReady: waits for an autocomplete's suggestions first, where
-      // a box has one, because some forms refuse to submit without them.
+      // submitWhenReady waits for an autocomplete's suggestions, since some forms
+      // refuse to submit without them.
       name: "pageSubmit", fn: "submitWhenReady", argOrder: ["selector", "named"],
       description: "Submit a field after filling it - presses Enter, or submits the surrounding form, or clicks its submit button. Typing alone leaves the text sitting in the box.",
       parameters: { type: "object", properties: { selector: { type: "string" }, named: { type: "string" } }, required: ["selector"] },
@@ -1229,31 +1017,13 @@ const TOOL_DEFS = {
 };
 
 /* ---------------------------------------------------------------------------
- * Data tools - answer questions with real numbers, rather than operate a page.
- *
- * A fundamentally different kind of tool from everything above. A control tool
- * (usgsSetParameter, pageClick, ...) is injected into the active tab and
- * manipulates its DOM. A data tool is a plain fetch() from this service worker
- * to a public agency API: no injection, no page bridge, no DOM at all. That
- * difference is the whole point - it can answer "what's the gage height in
- * Alaska" no matter which page the user is currently on, without navigating or
- * clicking anything first, which no amount of control tooling can do.
- *
- * URLs and response shape follow hydro-harvester's already-proven adapters
- * (hydro-harvester.user.js's `usgs` object). USGS Water Services needs no API
- * key and allows direct browser requests; one statewide call returns every
- * reporting gauge (verified: 126 gauges for Alaska in ~1.7s).
+ * Data tools: answer with numbers from public agency APIs (USGS, NWS, NOAA),
+ * fetched here, with no page involved, so they work from any page.
  */
 
-// Agencies go down - waterservices.usgs.gov returned 503 for an extended
-// period while this was being written, while USGS's OGC API, NWS and NOAA
-// stayed up. "returned 503" is jargon that reads like a bug in the question;
-// saying which service is unavailable, and that the others still work, is the
-// difference between a dead end and a usable answer.
-// NOAA's NWPS is slow and rate-limited by its own documentation, and every
-// ask re-fetched. A short memo makes a repeated question instant and keeps
-// the extension from being the reason a rate limit is hit. Deliberately brief
-// - these are current conditions, and stale readings were a real bug once.
+// An agency being down is said by name, with the others still working.
+// Responses are memoised briefly: NWPS is slow and rate-limited, and these are
+// current conditions, so the memo is short.
 const FETCH_CACHE = new Map();
 const CACHE_TTL_MS = 120000;
 
@@ -1310,22 +1080,16 @@ const US_STATES = {
   wyoming: "wy", "district of columbia": "dc", "puerto rico": "pr",
 };
 
-// ENV_VOCAB canonical concept -> the USGS parameter code the API wants. The
-// synonym half of this ("stage", "flow", "cfs", ...) already lives in
-// env-vocab.js; this is just the last hop from concept to wire format.
+// ENV_VOCAB concept -> USGS parameter code (synonyms live in env-vocab.js).
 const USGS_PARAM_CODES = {
   discharge: "00060", gageHeight: "00065", waterTemperature: "00010",
   specificConductance: "00095", dissolvedOxygen: "00300", pH: "00400",
   turbidity: "63680", precipitation: "00045", groundwaterLevel: "72019",
 };
 
-// Whether a cross-gauge min/median/max means anything for this parameter.
-//
-// Gage height does NOT aggregate: stage is measured against each gauge's own
-// datum, so some read against a local streambed and others against sea level.
-// Alaska simultaneously reports 0.46 ft and 2004.62 ft of "gage height" and
-// both are correct - a range over them is arithmetic on incompatible units,
-// however tidy it looks. Absolute-scale measurements aggregate fine.
+// Whether a cross-gauge min/median/max means anything. Gage height does not
+// aggregate: each gauge has its own datum (Alaska reports 0.46 ft and 2004.62
+// ft, both correct).
 const AGGREGATABLE_PARAMS = {
   discharge: true, waterTemperature: true, precipitation: true,
   specificConductance: true, dissolvedOxygen: true, pH: true, turbidity: true,
@@ -1340,21 +1104,11 @@ function resolveStateCode(text) {
   return null;
 }
 
-// Scans free text for a state name, so "what's the gage height in Alaska"
-// resolves without the caller having to isolate the state first. Longest
-// names first, so "west virginia" wins over "virginia".
+// Finds a state name in free text, longest names first ("west virginia"
+// before "virginia").
 /* ---------------------------------------------------------------------------
- * Typo tolerance.
- *
- * Exact matching meant one slip silently changed the answer: "gage hiehgt in
- * wyoming" found no parameter, so the data path was skipped entirely and the
- * question fell to the disabled model; "Alaskak" lost the state and quietly
- * became a page-control action instead. Both look like the tool ignoring you.
- *
- * Optimal string alignment (Levenshtein plus adjacent transpositions) is what
- * this needs rather than plain edit distance - real typing errors are mostly
- * transpositions. "hiehgt" is 4 substitutions from "height" but only 2
- * transpositions, so plain Levenshtein would miss it at any sane threshold.
+ * Typo tolerance: optimal string alignment (Levenshtein plus adjacent
+ * transpositions), since most typing errors are transpositions ("hiehgt").
  */
 function editDistance(a, b) {
   const m = a.length, n = b.length;
@@ -1375,19 +1129,15 @@ function editDistance(a, b) {
   return d[m][n];
 }
 
-// Short phrases get no slack at all: "stage" and "state" are one edit apart
-// and mean entirely different things here, so anything under 6 characters
-// must match exactly.
+// Under 6 characters must match exactly: "stage" and "state" are one edit apart.
 function allowedTypos(phrase) {
   if (phrase.length < 6) return 0;
   return phrase.length >= 9 ? 2 : 1;
 }
 
-// Slides a window the same length as the phrase across the text, so a
-// multi-word phrase ("gage height") can be matched against the same number
-// of typed words ("gage hiehgt").
-// Like fuzzyPhraseInText, but returns the misspelled text it matched, so the
-// caller can strip exactly those words back out of the instruction.
+// Slides a phrase-length window of words across the text, so "gage height"
+// matches "gage hiehgt". fuzzyMatchedText also returns the text it matched, so
+// the caller can strip it.
 function fuzzyMatchedText(text, phrase) {
   const allowed = allowedTypos(phrase);
   if (!allowed) return null;
@@ -1405,17 +1155,9 @@ function fuzzyPhraseInText(text, phrase) {
   return fuzzyMatchedText(text, phrase) !== null;
 }
 
-// People ask about cities, not states ("precipitation in Cleveland"), but
-// every one of these APIs is state-scoped. This maps a city to its state so
-// the question is answerable at all, and the city name doubles as a filter -
-// USGS names gauges after the town they sit in ("...at Omaha, Nebr."), so a
-// name match is often exactly the local gauge the person wanted.
-//
-// Deliberately city->state only, no coordinates: a wrong state is obvious and
-// fixable, whereas plausible-looking wrong coordinates would silently return
-// the wrong gauges. Distance-based search can come later from a real dataset.
-// Names identical to a state ("Washington") are omitted to avoid fighting the
-// state matcher.
+// City -> state, since these APIs are state-scoped, and the city doubles as a
+// gauge-name filter. No coordinates: a wrong state is obvious, wrong
+// coordinates are not. Names identical to a state are left out.
 const US_CITIES = {
   "new york city": "ny", "los angeles": "ca", chicago: "il", houston: "tx", phoenix: "az",
   philadelphia: "pa", "san antonio": "tx", "san diego": "ca", dallas: "tx", "san jose": "ca",
@@ -1469,21 +1211,15 @@ const US_CITIES = {
   "white plains": "ny", springfield_ma: "ma", cambridge: "ma", lowell: "ma", "new bedford": "ma",
 };
 
-// Words that are not misspellings of anywhere. The typo tolerance below
-// exists for "tallahasee", and it read "august" as one edit from "Augusta" -
-// so "make the date august 12 2026" typed Augusta into a search box and
-// reported it with a tick beside it. A month is a real word with a meaning
-// of its own, and so is a weekday; neither is somebody's failed attempt at
-// a place name.
+// Real words that are one typo from a place: months and weekdays ("august" is
+// not Augusta).
 const NOT_A_PLACE = new Set([
   "january", "february", "march", "april", "may", "june", "july", "august",
   "september", "october", "november", "december",
   "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
   "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
   "today", "yesterday", "tomorrow",
-  // One typo from a place and a word of their own: "the boat landing" is
-  // not Lansing, "riverine flooding" is not Riverside, Indian Creek is not
-  // in Indiana.
+  // "landing" is not Lansing, "riverine" is not Riverside, "indian" is not Indiana.
   "landing", "billing", "riverine", "settle", "province", "handler", "modest",
   "savanna", "montane", "indian", "indians", "florid",
 ]);
@@ -1495,8 +1231,7 @@ const MONTH_NUM = {
   december: 12, dec: 12,
 };
 
-// The date a request is asking for, as the value a date field wants. Written
-// out, slashed, or already in the form an input uses.
+// The date a request asks for, as an input's yyyy-mm-dd value.
 function isoDateFrom(text) {
   const t = String(text || "").toLowerCase();
   const iso = t.match(/\b(\d{4})-(\d{2})-(\d{2})\b/);
@@ -1518,8 +1253,7 @@ function isoDateFrom(text) {
   return null;
 }
 
-// A request about a date, which is not a request about a place however much
-// "august" resembles one. Month-and-number, or a written-out date.
+// Whether a request is about a date (month and day, or written out).
 function looksLikeDate(text) {
   const t = String(text || "").toLowerCase();
   const month = /\b(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\b/.test(t);
@@ -1539,12 +1273,7 @@ function findCityInText(text) {
       return { city: name, code: US_CITIES[name], matched: name };
     }
   }
-  // Same typo tolerance states and parameters already had - city names are
-  // long and easy to misspell ("tallahasee"), and without this the city is
-  // lost, which loses the state with it and sinks the whole question.
-  // Typo tolerance, but not against a word that means something else. A
-  // date is not a misspelt place, and the correction was confident enough
-  // to act on.
+  // Typo-tolerant city matching, but never on a date.
   if (looksLikeDate(t)) return null;
   for (const name of names) {
     const hit = fuzzyMatchedText(t, name);
@@ -1555,9 +1284,8 @@ function findCityInText(text) {
   return null;
 }
 
-// Two-letter codes that are also ordinary English words. These only count as
-// a state when the writer capitalized them, otherwise "precipitation in
-// Fremont" matches Indiana and "rain or snow" matches Oregon.
+// Two-letter codes that are also English words count as a state only when
+// capitalised ("in", "or").
 const AMBIGUOUS_STATE_CODES = new Set(["in", "or", "me", "hi", "ok", "de", "la", "pa", "ma", "mo", "oh", "id", "co", "mt", "ne"]);
 
 function findStateInText(text) {
@@ -1570,8 +1298,7 @@ function findStateInText(text) {
     if (new RegExp(`\\b${name}\\b`).test(lower)) return { name, code: US_STATES[name], matched: name };
   }
 
-  // Then two-letter codes - people write "fremont ca" far more often than
-  // "fremont california".
+  // Then two-letter codes ("fremont ca").
   const nameByCode = {};
   for (const [name, code] of Object.entries(US_STATES)) nameByCode[code] = name;
   for (const m of raw.matchAll(/\b([A-Za-z]{2})\b/g)) {
@@ -1581,8 +1308,7 @@ function findStateInText(text) {
     return { name: nameByCode[code], code, matched: m[1].toLowerCase() };
   }
 
-  // Last resort, same reasoning as parameters: "Alaskak" shouldn't silently
-  // lose the state and turn a question into a page action.
+  // Last resort: fuzzy, so "Alaskak" keeps its state.
   for (const name of names) {
     const hit = fuzzyMatchedText(lower, name);
     if (hit && !NOT_A_PLACE.has(hit)) return { name, code: US_STATES[name], matched: name, corrected: name };
@@ -1590,9 +1316,8 @@ function findStateInText(text) {
   return null;
 }
 
-// Same idea for the parameter, using env-vocab's synonym tables. Synonyms
-// under 3 characters ("ft", "do") are skipped - they collide with ordinary
-// words far too often to match safely against free text.
+// The parameter, from env-vocab's synonyms. Synonyms under 3 characters
+// ("ft", "do") are skipped: they collide with ordinary words.
 function findParameterInText(text) {
   if (typeof ENV_VOCAB === "undefined") return null;
   const t = (text || "").toLowerCase();
@@ -1609,8 +1334,7 @@ function findParameterInText(text) {
       return { canonical: c.canonical, code: USGS_PARAM_CODES[c.canonical], matched: c.synonym };
     }
   }
-  // Only after every exact match has failed, so a correctly spelled term can
-  // never lose to a fuzzy hit on something else.
+  // Fuzzy only after every exact match failed.
   for (const c of candidates) {
     if (fuzzyPhraseInText(t, c.synonym)) {
       return { canonical: c.canonical, code: USGS_PARAM_CODES[c.canonical], matched: c.synonym, corrected: c.synonym };
@@ -1619,10 +1343,8 @@ function findParameterInText(text) {
   return null;
 }
 
-// NWPS has no usable state filter (a state.abbreviation query hangs past 40s),
-// so gauges are fetched by bounding box and filtered by state afterward, the
-// same approach hydro-harvester settled on. Boxes are deliberately generous;
-// out-of-state gauges get dropped by the filter, not by the box.
+// NWPS has no usable state filter, so gauges are fetched by a generous
+// bounding box and filtered by state afterwards.
 const STATE_BBOX = {
   al: [-88.5, 30.1, -84.9, 35.1], ak: [-179.2, 51.0, -129.9, 71.6], az: [-114.9, 31.3, -109.0, 37.1],
   ar: [-94.7, 33.0, -89.6, 36.6], ca: [-124.5, 32.5, -114.1, 42.1], co: [-109.1, 36.9, -102.0, 41.1],
@@ -1651,8 +1373,7 @@ const FLOOD_LABEL = {
   action: "Action stage", no_flooding: "No flooding", not_defined: "No thresholds set",
 };
 
-// "3h ago" reads better than a raw timestamp, and sidesteps the gauge's
-// timezone differing from the reader's.
+// "3h ago" rather than a timestamp in the gauge's time zone.
 function relativeAge(iso) {
   if (!iso) return "";
   const mins = Math.round((Date.now() - new Date(iso).getTime()) / 60000);
@@ -1671,18 +1392,13 @@ function median(nums) {
   return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
 }
 
-// One statewide call, summarized rather than returned whole. A state can have
-// well over a hundred reporting gauges, so handing back every record would be
-// useless to a person and would blow up the prompt if it were ever fed back to
-// a model. "The gage height in Alaska" has no single answer, and this says so
-// honestly: a count, the range, and a handful of named examples.
+// One statewide call, summarised: a count, the range and a few named examples,
+// since a state can have hundreds of gauges.
 async function usgsCurrentConditions({ state, parameter, nameContains }) {
   const stateCode = resolveStateCode(state) || (findStateInText(state) || {}).code;
   if (!stateCode) throw new Error(`don't recognize "${state}" as a US state`);
 
-  // Accept a raw USGS code, an ENV_VOCAB canonical name (what planDataTool
-  // hands over), or free text containing a synonym - a canonical key is not
-  // listed among its own synonyms, so it needs its own check.
+  // Accepts a USGS code, an ENV_VOCAB canonical name, or text with a synonym.
   const byCode = Object.entries(USGS_PARAM_CODES).find(([, c]) => c === String(parameter || ""));
   const known = USGS_PARAM_CODES[parameter]
     ? { canonical: parameter, code: USGS_PARAM_CODES[parameter] }
@@ -1712,20 +1428,15 @@ async function usgsCurrentConditions({ state, parameter, nameContains }) {
     };
   }).filter((r) => r.valid);
 
-  // USGS's "active" site list still serves gauges whose newest reading is
-  // years old - seen live: a California precipitation gauge last reporting in
-  // 2012, returned alongside genuinely current ones. Letting those into a
-  // "current conditions" answer quietly corrupts the range, so they're
-  // dropped and counted rather than shown.
+  // USGS's active list includes gauges whose last reading is years old; those
+  // are dropped and counted, not shown as current.
   const STALE_HOURS = 24;
   const isStale = (r) => r.observedAt && (Date.now() - new Date(r.observedAt).getTime()) > STALE_HOURS * 3600e3;
   const staleExcluded = readings.filter(isStale).length;
   readings = readings.filter((r) => !isStale(r));
 
-  // A name filter that matches nothing falls back to the whole state rather
-  // than returning an empty answer - "no gauge is named Cleveland" is not the
-  // same as "there is no data", and the statewide numbers are still the best
-  // available answer to the question that was actually asked.
+  // A name filter that matches nothing falls back to the whole state: "no gauge
+  // is named Cleveland" is not "no data".
   const filter = (nameContains || "").trim().toLowerCase();
   let filterMissed = false;
   if (filter) {
@@ -1747,10 +1458,8 @@ async function usgsCurrentConditions({ state, parameter, nameContains }) {
     gaugesReporting: readings.length,
     staleExcluded: staleExcluded || undefined,
     unit,
-    // Omitted entirely when the parameter doesn't aggregate, rather than
-    // computed-and-flagged, so nothing downstream - a model summarizing this
-    // included - can lift a meaningless number out and present it as a real
-    // statewide figure.
+    // No range at all when the parameter does not aggregate, so nothing
+    // downstream can present one.
     range: values.length && canAggregate
       ? { min: Math.min(...values), median: median(values), max: Math.max(...values) }
       : null,
@@ -1760,9 +1469,7 @@ async function usgsCurrentConditions({ state, parameter, nameContains }) {
       ? `${readings.length} gauges report this - showing 5. Narrow with nameContains (e.g. a river name) for a specific one.`
       : undefined,
     source: "USGS Water Services (waterservices.usgs.gov), no API key required",
-    // Presentation is decided here, by the tool that knows what its numbers
-    // mean, so popup.js can stay a generic renderer instead of growing a
-    // switch over every data tool's shape.
+    // Each tool decides its own display, so the panel stays a generic renderer.
     display: {
       title: `${known.canonical || paramCode} · ${stateCode.toUpperCase()}`,
       subtitle: !readings.length
@@ -1790,9 +1497,8 @@ async function usgsCurrentConditions({ state, parameter, nameContains }) {
   };
 }
 
-// Which gauges are at or above action stage. NWPS carries each gauge's flood
-// category inline, so one bounding-box sweep answers this with no per-gauge
-// follow-up (Idaho: 224 in-state gauges in ~3s).
+// Gauges at or above action stage. NWPS carries each gauge's flood category,
+// so one bounding-box sweep answers it.
 async function nwpsFloodStatus({ state }) {
   const stateCode = resolveStateCode(state) || (findStateInText(state) || {}).code;
   if (!stateCode) throw new Error(`don't recognize "${state}" as a US state`);
@@ -1826,10 +1532,8 @@ async function nwpsFloodStatus({ state }) {
       };
     });
 
-  // "Flooding" here means action stage or worse, observed OR forecast - a
-  // forecast of flooding is the whole point of a risk question, and action
-  // stage is where agencies actually start responding. Currently-flooding
-  // gauges sort above merely-forecast ones.
+  // "Flooding" is action stage or worse, observed or forecast; observed sorts
+  // first.
   const flooding = gauges
     .filter((g) => g.rank >= FLOOD_RANK.action)
     .sort((a, b) => b.rank - a.rank || b.observedRank - a.observedRank);
@@ -1858,9 +1562,7 @@ async function nwpsFloodStatus({ state }) {
       rows: flooding.slice(0, 8).map((g) => {
         const observedLabel = FLOOD_LABEL[g.category] || g.category;
         const forecastLabel = g.forecastCategory ? (FLOOD_LABEL[g.forecastCategory] || g.forecastCategory) : null;
-        // Say which of the two put this gauge on the list, otherwise a
-        // forecast-driven row reads as a flat contradiction ("No flooding"
-        // under a heading about gauges at or above action stage).
+        // Says whether the observation or the forecast put the gauge on the list.
         const byForecast = g.forecastRank > g.observedRank;
         return {
           name: g.name,
@@ -1912,22 +1614,16 @@ async function nwsAlerts({ state, floodOnly = true }) {
   };
 }
 
-// Generic words in a waterbody name. Dropped before searching because USGS
-// abbreviates them unpredictably - "BIGHORN RIVER AT THERMOPOLIS" sits beside
-// "BIGHORN R AT NEIBER" and "BIGHORN R BEL BLACK WILLOW DRAW", so searching
-// the full phrase "bighorn river" silently misses a third of the gauges.
-// Searching the distinctive tokens instead catches every spelling.
+// Generic waterbody words, which USGS abbreviates unpredictably ("BIGHORN R
+// AT NEIBER"); searching the distinctive words catches every spelling.
 const WATERBODY_GENERICS = new Set([
   "river", "riv", "creek", "crk", "ck", "lake", "lk", "reservoir", "res",
   "fork", "branch", "brook", "bayou", "canal", "ditch", "run", "slough",
   "stream", "pond", "the", "at", "near", "nr", "above", "below", "abv", "bel",
 ]);
 
-// Any river, creek, lake or landmark USGS has named a gauge after - which is
-// the authoritative answer to "where is this", far better than a hand-kept
-// table of place names that would be wrong at the edges and endless to
-// maintain. Returns the gauges and, when a measurement is named, their
-// current readings - so no state is needed at all.
+// Finds gauges USGS has named after a river, creek, lake or landmark, and
+// their readings when a measurement is named. No state needed.
 async function usgsFindGauges({ place, parameter, state }) {
   const tokens = (place || "")
     .toLowerCase()
@@ -1935,27 +1631,11 @@ async function usgsFindGauges({ place, parameter, state }) {
     .filter((w) => w.length > 1 && !WATERBODY_GENERICS.has(w));
   if (!tokens.length) throw new Error(`"${place}" doesn't contain a name to search for`);
 
-  // The generic word is dropped from the tokens (USGS abbreviates it
-  // unpredictably) but kept for narrowing, because dropping it entirely was
-  // too broad to be useful: "snake river" matched so many gauges containing
-  // SNAKE that the actual Snake River fell outside the result window and the
-  // answer came back as Snake Creek, Georgia.
-  //
-  // One letter does the narrowing neatly: "%SNAKE R%" matches both "SNAKE
-  // RIVER AT..." and the abbreviated "SNAKE R AT...", while excluding SNAKE
-  // CREEK and SNAKEDEN. Some names put the generic first ("LAKE TAHOE"), so
-  // both orders are tried.
-  // Order matters, and dropping the generics threw it away. "North Fork
-  // Elkhorn River" became the tokens NORTH + ELKHORN and the pattern
-  // "%NORTH ELKHORN F%", which matches nothing: the real gauge is NORTH FORK
-  // ELKHORN RIVER, with the generic in the middle. The river exists, has two
-  // gauges, and the search returned zero - so the question fell past the data
-  // planner and came back as an offer to click an unrelated link.
-  //
-  // So the pattern is built from the words as written, generics included,
-  // joined by wildcards. Only a trailing generic is shortened to its first
-  // letter, which is the one USGS abbreviates unpredictably ("SNAKE R AT"),
-  // and which was the reason for dropping them in the first place.
+  // The pattern keeps the words in order, generics included, joined by
+  // wildcards ("NORTH FORK ELKHORN RIVER" has its generic in the middle). Only a
+  // trailing generic is cut to its first letter: "%SNAKE R%" matches "SNAKE
+  // RIVER" and "SNAKE R" but not SNAKE CREEK. Both orders are tried for names
+  // that lead with it ("LAKE TAHOE").
   const words = (place || "").toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 1);
   const last = words[words.length - 1];
   const trailingGeneric = WATERBODY_GENERICS.has(last) && last.length > 2 ? last : null;
@@ -1967,8 +1647,7 @@ async function usgsFindGauges({ place, parameter, state }) {
   const reversed = trailingGeneric ? `%${trailingGeneric.toUpperCase()} ${body.join("%")}%` : null;
   const patterns = reversed ? [forward, reversed] : [forward];
 
-  // Only letters, digits and spaces survive tokenizing, so nothing can break
-  // out of the quoted CQL strings below.
+  // Only letters, digits and spaces survive, so nothing escapes the CQL strings.
   const cql = patterns.map((p) => `monitoring_location_name LIKE '${p}'`).join(" OR ");
   const url = "https://api.waterdata.usgs.gov/ogcapi/v0/collections/monitoring-locations/items" +
     `?filter=${encodeURIComponent(cql)}&limit=200&f=json`;
@@ -1979,24 +1658,17 @@ async function usgsFindGauges({ place, parameter, state }) {
     return { id: p.monitoring_location_number, name: p.monitoring_location_name, state: p.state_name };
   }).filter((g) => g.id && g.name);
 
-  // The CQL wildcard matches inside words, so '%SNAKE%' happily returns
-  // SNAKEDEN BRANCH, and dropping the generic ("river") removes the only
-  // thing that would have excluded Bighorn *Park*. Both were returning
-  // confidently wrong gauges in the wrong states, so the broad query is
-  // treated as a candidate set and narrowed here.
+  // The wildcard matches inside words (SNAKEDEN), so results are narrowed to
+  // whole-word matches here.
   const wholeWord = all.filter((g) =>
     tokens.every((t) => new RegExp(`\\b${t}\\b`, "i").test(g.name)));
 
-  // USGS names a gauge after its waterbody first - "BIGHORN RIVER AT
-  // WORLAND", "SNAKE RIVER NEAR MORAN" - so a name *starting* with the term
-  // is almost certainly the waterbody itself, while a later mention is
-  // usually a landmark it happens to pass ("GORE CREEK ABOVE BIGHORN PARK").
+  // USGS names a gauge after its waterbody first, so a name starting with the
+  // term is the waterbody; a later mention is usually a landmark.
   const leading = wholeWord.filter((g) => new RegExp(`^\\s*${tokens[0]}\\b`, "i").test(g.name));
   let gauges = leading.length ? leading : wholeWord;
 
-  // Naming a state has to actually narrow, or the advice to name one is a
-  // dead end - the same shape as telling someone to ask for an average that
-  // then does not work.
+  // A named state must actually narrow the result.
   const wantState = state ? resolveStateCode(state) : null;
   if (wantState) {
     const inState = gauges.filter((g) => resolveStateCode(g.state || "") === wantState);
@@ -2004,10 +1676,8 @@ async function usgsFindGauges({ place, parameter, state }) {
   }
   const states = [...new Set(gauges.map((g) => g.state).filter(Boolean))];
   if (!gauges.length) {
-    // Every source here is a US federal agency. A place outside that coverage
-    // is not a spelling mistake, and saying "no gauge by that name" invites
-    // someone to keep trying - worse, a same-named US place would have
-    // answered confidently about the wrong continent.
+    // Every source is a US agency: a place outside the US is said to be outside
+    // coverage, not misspelled.
     return {
       place, found: 0, coverage: "united states only",
       display: {
@@ -2061,11 +1731,8 @@ async function usgsFindGauges({ place, parameter, state }) {
   const values = readings.map((r) => r.value);
   const unit = (readings[0] && readings[0].unit) || "";
 
-  // Gauges spread across several states are not one river. "Smith River"
-  // matches nine, from New Hampshire to Alaska, and a median across them -
-  // 132 ft3/s - describes nothing that exists. The same fault as averaging
-  // gage heights from different datums, arriving by a different route: the
-  // numbers are comparable in unit and meaningless in aggregate.
+  // Gauges in several states are different rivers ("Smith River" matches nine):
+  // no summary across them.
   const oneRiver = states.length <= 1;
   const summarisable = canAggregate && oneRiver;
 
@@ -2082,8 +1749,7 @@ async function usgsFindGauges({ place, parameter, state }) {
     source: "USGS monitoring locations + Water Services, no API key required",
     display: {
       title: `${known.canonical} · ${place}`,
-      // A gauge existing and a gauge measuring this are different things, and
-      // conflating them would read as "no such river".
+      // A gauge existing and a gauge measuring this are different things.
       subtitle: readings.length
         ? `${readings.length} of ${gauges.length} gauges reporting · ${states.join(", ")}`
         : `${gauges.length} gauge${gauges.length === 1 ? "" : "s"} found in ${states.join(", ")}, but none report ${known.canonical}`,
@@ -2102,9 +1768,7 @@ async function usgsFindGauges({ place, parameter, state }) {
         value: r.value != null ? `${r.value} ${r.unit}` : (r.state || ""),
         meta: r.observedAt ? relativeAge(r.observedAt) : r.id,
       })),
-      // Several unrelated rivers can share a name - there are Snake Rivers in
-      // Idaho, Minnesota, Nebraska and Colorado - so say so rather than let
-      // a spread of states read as a matching bug.
+      // Unrelated rivers can share a name; say so.
       note: !readings.length
         ? "try discharge or gage height, which more gauges report"
         : states.length > 2
@@ -2115,18 +1779,9 @@ async function usgsFindGauges({ place, parameter, state }) {
   };
 }
 
-// Air temperature, humidity and the rest are weather, not water - USGS
-// doesn't measure them, so these come from NWS observation stations.
-//
-// NWS is location-based rather than state-based (its /stations?state= listing
-// is alphabetically capped before reaching the reporting ICAO stations), so a
-// coordinate is needed. Rather than ship a fabricated table of city
-// coordinates, one is derived: a USGS gauge named after the place *within the
-// resolved state*, falling back to the state's own bounding-box centre. The
-// state constraint is what makes this safe - an unconstrained name search for
-// "OMAHA" returns an Omaha Lake in Arkansas. The reporting station and its
-// description are always named, so an imprecise fix is visible rather than
-// silent.
+// Weather comes from NWS stations, which need a coordinate: a USGS gauge named
+// after the place within the resolved state, else the state's centre. The
+// station used is always named, so an imprecise fix is visible.
 async function nwsPointFor({ stateCode, place }) {
   if (place) {
     const stateName = Object.keys(US_STATES).find((n) => US_STATES[n] === stateCode);
@@ -2141,15 +1796,9 @@ async function nwsPointFor({ stateCode, place }) {
         if (res.ok) {
           const d = await res.json();
           const feats = ((d && d.features) || []).filter((f) => f.geometry && f.geometry.coordinates);
-          // USGS writes the settlement last ("... at Omaha, Nebr.") and the
-          // waterbody first, so a leading match is usually a creek that
-          // merely shares the name - "SOUTH OMAHA CREEK" sits 70 miles from
-          // Omaha and was picking a Sioux City weather station. Prefer a
-          // trailing mention, which really is the town the gauge is in.
-          // The town must *begin* the segment after "at" or a comma. Allowing
-          // anything in between matched "PETTIBONE CREEK AT NORTH CHICAGO"
-          // for Chicago, which put the weather station 40 miles away in
-          // Waukegan - a different city with different weather.
+          // Prefer a gauge whose name ends with the town ("... at Omaha, Nebr."); a
+          // leading match is usually a creek sharing the name. The town must begin the
+          // segment after "at" or a comma ("NORTH CHICAGO" is not Chicago).
           const town = new RegExp(`(?:\\bat\\s+|,\\s*)${tokens.join("\\s+")}\\b`, "i");
           const hit = feats.find((f) => town.test(f.properties.monitoring_location_name)) || feats[0];
           if (hit) {
@@ -2166,15 +1815,11 @@ async function nwsPointFor({ stateCode, place }) {
   return { lat: (s + n) / 2, lon: (w + e) / 2, basis: `centre of ${stateCode.toUpperCase()}` };
 }
 
-// A question about Friday, or about a week, is not a question about now.
-// Answering it with current conditions looks answered while being wrong,
-// which is worse than refusing - so a time cue routes to the forecast
-// instead. Returns what was asked for, or null for "right now".
+// A question about Friday or a week is about the forecast, not now. Returns
+// what was asked for, or null for right now.
 const FORECAST_DAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
 
-// People abbreviate days, and the tables being read do too ("Wed Sep 16").
-// Matching full names only meant "on Wed" lost the day silently and answered
-// about today instead - a wrong answer that looks entirely right.
+// Day abbreviations, as people and tables write them ("Wed Sep 16").
 const DAY_ABBREVIATIONS = {
   mon: "monday", tue: "tuesday", tues: "tuesday", wed: "wednesday", weds: "wednesday",
   thu: "thursday", thur: "thursday", thurs: "thursday", fri: "friday",
@@ -2185,8 +1830,7 @@ function findDayInText(text) {
   const t = (text || "").toLowerCase();
   const full = FORECAST_DAYS.find((d) => new RegExp(`\\b${d}\\b`).test(t));
   if (full) return full;
-  // Word-boundary matching keeps "sun" out of "sunny" and "sat" out of
-  // "saturate".
+  // Word boundaries keep "sun" out of "sunny".
   for (const [abbr, day] of Object.entries(DAY_ABBREVIATIONS)) {
     if (new RegExp(`\\b${abbr}\\b`).test(t)) return day;
   }
@@ -2195,22 +1839,13 @@ function findDayInText(text) {
 
 function forecastWhen(text) {
   const t = (text || "").toLowerCase();
-  // "Probability of precipitation" is a forecast NWS publishes, not something
-  // a gauge measures. Matching it against the USGS precipitation parameter
-  // answered with rain gauges reading zero - measured rainfall so far, which
-  // is a different quantity from the chance of rain to come.
+  // "Probability of precipitation" is a forecast, not a gauge reading.
   if (/\bprobability of precip\w*\b|\bchance of (rain|precip\w*|showers|storms)\b|\bwill it (rain|snow)\b|\bpop\b/.test(t)) {
     const namedDay = findDayInText(t);
     return namedDay ? `rain:${namedDay}` : "rain";
   }
-  // A maximum or minimum is not a current reading. Answering "max
-  // temperature in Chicago" with whatever the thermometer says right now is
-  // the same silent substitution as answering "Friday" with today - and it
-  // is why the number disagreed with weather.gov, which shows the forecast
-  // high. NWS gives the day's high as its daytime period and the night's low
-  // as the night period.
-  // "max ... on tuesday" is both an extreme and a day; answering with today's
-  // high ignores half the question.
+  // A maximum or minimum is the forecast high or low (NWS's day or night
+  // period), not the current reading, and may be for a named day.
   const namedDay = findDayInText(t);
   if (/\b(max|maximum|high|highest|hottest|warmest)\b/.test(t)) return namedDay ? `high:${namedDay}` : "high";
   if (/\b(min|minimum|low|lowest|coldest|coolest)\b/.test(t)) return namedDay ? `low:${namedDay}` : "low";
@@ -2221,8 +1856,7 @@ function forecastWhen(text) {
   const day = findDayInText(t);
   if (day) return day;
   if (/\bforecast\b|\bwill it\b|\bgoing to be\b/.test(t)) return "week";
-  // "yesterday" and "last week" are history, which NWS's forecast cannot
-  // answer - flagged so the caller can say so rather than quietly forecast.
+  // "yesterday" and "last week" are history, which the forecast cannot answer.
   if (/\byesterday\b|\blast (week|month|night)\b|\bpast\b/.test(t)) return "past";
   return null;
 }
@@ -2243,11 +1877,8 @@ async function nwsForecast({ state, place, when }) {
   const periods = (((await fRes.json()).properties) || {}).periods || [];
   if (!periods.length) throw new Error("NWS returned an empty forecast");
 
-  // A named place that could not be found falls back to the middle of its
-  // state, which is a real forecast for somewhere nobody asked about -
-  // Hermantown's high came back as 72 when the town's own was 62, under the
-  // heading "hermantown". The basis said "centre of MN" further down, but the
-  // headline is what gets read. So a miss is named in the headline instead.
+  // A place that was not found falls back to the state's centre, and the
+  // headline says so.
   const missed = place && /^centre of /.test(located.basis || "");
   const label = missed ? `${place} not found · ${located.basis}`
     : place || located.stateCode.toUpperCase();
@@ -2283,8 +1914,7 @@ async function nwsForecast({ state, place, when }) {
     };
   }
 
-  // An extreme, optionally for a named day: "high:tuesday" means Tuesday's
-  // daytime period rather than the next one available.
+  // "high:tuesday" means Tuesday's daytime period.
   if (when === "high" || when === "low" || /^(high|low):/.test(when)) {
     const [kind, day] = when.split(":");
     const wantDaytime = kind === "high";
@@ -2332,8 +1962,7 @@ async function nwsForecast({ state, place, when }) {
     };
   }
 
-  // A week: the daytime highs, which is what "weekly average" means to a
-  // person. Labelled as a forecast average, not a historical one.
+  // A week: the daytime highs, labelled a forecast average.
   const days = when === "weekend"
     ? periods.filter((p) => p.isDaytime && /saturday|sunday/i.test(p.name))
     : periods.filter((p) => p.isDaytime).slice(0, 7);
@@ -2371,15 +2000,12 @@ function readable(n) {
   return Number(n).toLocaleString("en-US", { maximumFractionDigits: 2 });
 }
 
-// Both weather tools need the same thing: a state, and a coordinate inside
-// it. Kept in one place so they can't drift apart.
+// Both weather tools resolve a state and a coordinate here.
 async function resolveWeatherPoint({ state, place }) {
   let stateCode = resolveStateCode(state) || (findStateInText(state || "") || {}).code
     || (findCityInText(place || state || "") || {}).code;
 
-  // No state and an unfamiliar place: ask USGS where anything by that name
-  // is. The city table only holds ~200 places, so this is what makes weather
-  // work for the rest of the country rather than failing on Vancouver.
+  // No state and an unfamiliar place: ask USGS where anything by that name is.
   if (!stateCode && place) {
     const found = await usgsFindGauges({ place }).catch(() => null);
     const firstState = found && found.states && found.states[0];
@@ -2454,9 +2080,8 @@ async function nwsConditions({ state, place }) {
     source: "National Weather Service (api.weather.gov), no API key required",
     display: {
       title: `Weather now · ${place || stateCode.toUpperCase()}`,
-      // Named explicitly: this is an observation at a specific station, which
-      // is not what weather.gov's page shows for a city (a forecast for a
-      // grid square), so the two legitimately differ.
+      // An observation at a named station, which can differ from weather.gov's
+      // grid forecast for a city.
       subtitle: `observed at ${station.name || station.id} · ${relativeAge(obs.timestamp)}`,
       stats, rows,
       note: point.basis,
@@ -2465,10 +2090,7 @@ async function nwsConditions({ state, place }) {
   };
 }
 
-// History, which weather has had (through the forecast) and water has not:
-// time questions about water were refused outright. USGS's daily-values
-// service answers them - a daily mean per day, which is the right grain for
-// "average discharge last month" and far less data than instantaneous values.
+// History for water: USGS daily values, one mean per day.
 async function usgsTimeSeries({ site, place, parameter, days = 30 }) {
   const known = USGS_PARAM_CODES[parameter]
     ? { canonical: parameter, code: USGS_PARAM_CODES[parameter] }
@@ -2477,8 +2099,7 @@ async function usgsTimeSeries({ site, place, parameter, days = 30 }) {
 
   let siteCode = /^\d{8,15}$/.test(String(site || "").trim()) ? String(site).trim() : null;
   let siteLabel = siteCode;
-  // A name rather than a number: find the gauge first, the same way a
-  // question naming a river does.
+  // A name rather than a site number: find the gauge first.
   if (!siteCode && (place || site)) {
     const found = await usgsFindGauges({ place: place || site });
     const first = (found.gauges || [])[0];
@@ -2518,9 +2139,7 @@ async function usgsTimeSeries({ site, place, parameter, days = 30 }) {
   const mean = values.length ? values.reduce((a, b) => a + b, 0) / values.length : null;
   const round = (n) => (n == null ? null : Math.round(n * 100) / 100);
 
-  // Gage height is measured from each gauge's own datum, but a single gauge
-  // compared against itself over time is perfectly coherent - unlike the
-  // cross-gauge case, where averaging is meaningless.
+  // One gauge against itself over time is coherent, even for gage height.
   return {
     site: siteCode, name: ts.sourceInfo && ts.sourceInfo.siteName || siteLabel,
     parameter: known.canonical, unit, days: span,
@@ -2544,9 +2163,7 @@ async function usgsTimeSeries({ site, place, parameter, days = 30 }) {
   };
 }
 
-// One gauge's full record: flood thresholds, the current category, the USGS
-// site it pairs with. Answers "how close to flooding is this one" where
-// waterFloodStatus answers it for a whole state.
+// One gauge's flood thresholds, category and paired USGS site.
 async function nwpsGaugeDetail({ gauge }) {
   const id = String(gauge || "").trim().toUpperCase();
   if (!id) throw new Error("name a gauge, by its NWPS id (e.g. ACKI1)");
@@ -2556,8 +2173,7 @@ async function nwpsGaugeDetail({ gauge }) {
   const observed = (data.status && data.status.observed) || {};
   const forecast = (data.status && data.status.forecast) || {};
   const categories = (data.flood && data.flood.categories) || {};
-  // NWPS writes -9999 where a threshold is not defined, which would read as a
-  // real stage far below the river.
+  // NWPS writes -9999 for an undefined threshold.
   const thresholds = Object.entries(categories)
     .map(([name, c]) => ({ name, stage: c && c.stage }))
     .filter((t) => Number.isFinite(t.stage) && t.stage > -9000);
@@ -2587,8 +2203,7 @@ async function nwpsGaugeDetail({ gauge }) {
   };
 }
 
-// Available on every route, unlike TOOL_DEFS' per-site control tools - a data
-// question doesn't care what page is open.
+// Available on every route: a data question does not depend on the page.
 const DATA_TOOLS = [
   {
     name: "waterCurrentConditions",
@@ -2696,48 +2311,27 @@ const DATA_TOOLS = [
 ];
 
 /* ---------------------------------------------------------------------------
- * Model-free matching against a page's own controls.
- *
- * The named manifests (USGS, SITE, NOAA, FCP) each have a hand-written fast
- * path, but an arbitrary site had none - every instruction on an unmapped
- * page fell straight to the model, which is precisely the slow, unreliable
- * tier. Yet inventory() already returns every control with a human label and
- * a real selector, so "click year to date" can be matched against those
- * labels directly, with no model involved at all.
- *
- * This is the cheap half of a two-stage design: match literally here, and
- * leave genuinely ambiguous phrasing to a model. It deliberately refuses to
- * guess - a wrong click on an unknown page is worse than saying "did you
- * mean one of these three".
+ * Model-free matching against a page's own controls: inventory() gives every
+ * control a label and a selector, so "click year to date" can be matched
+ * directly. It refuses to guess; ambiguous phrasing is left to the model.
  */
 const STOP_WORDS = new Set([
   "the", "a", "an", "to", "on", "in", "of", "for", "and", "or", "is", "are",
   "please", "click", "press", "select", "choose", "set", "show", "switch",
   "change", "toggle", "open", "me", "my", "it", "this", "that", "button",
   "option", "tab", "give", "get", "want", "would", "like", "can", "you",
-  // The plural of "it": a pointer back to the step before, never a name.
-  // "Show the roads, then select all of them" matched nothing, because no
-  // control was called "them".
+  // Pronouns pointing back to an earlier step, never a name.
   "them", "they", "these", "those",
 ]);
 
-// Accents folded away before anything is compared. Splitting on [^a-z0-9]
-// treated every accented letter as a word boundary, so "Espanol" could never
-// reach a link labelled "Espanol" - the label tokenised to "espa" and "ol",
-// two fragments matching nothing. Every federal site carries that link by
-// law, and the same break hit "Mayaguez", "Canon City" and every other
-// place name a river gauge is named after.
+// Accents are folded before comparing, so "Español" matches.
 function foldAccents(text) {
   try { return String(text || "").normalize("NFD").replace(/[\u0300-\u036f]/g, ""); }
   catch (e) { return String(text || ""); }
 }
 
-/* A unit written short after a number, written out. "Switch to the 500 year
- * flood" never reached an option reading "500yr": the page wrote one token,
- * the request two, and neither "500" nor "year" matched "500yr". Pages
- * abbreviate spans freely - 6hr, 2wk, 3mo, 30min - and people write them
- * out. Only after a number, so "min temperature" and a person called Mo
- * are left alone.
+/* A short unit after a number, written out: "500yr" matches "500 year".
+ * Only after a number, so "min temperature" is untouched.
  */
 const UNIT_SHORT = { yr: "year", yrs: "years", hr: "hour", hrs: "hours", wk: "week", wks: "weeks",
   mo: "month", mos: "months", mth: "month", mths: "months", min: "minute", mins: "minutes",
@@ -2747,20 +2341,9 @@ function spelledUnits(text) {
   return String(text || "").replace(UNIT_AFTER_NUMBER, (_, d, u) => `${d} ${UNIT_SHORT[u.toLowerCase()]}`);
 }
 
-/* The instruction, with the conversation taken off the front and back.
- *
- * "clcik 30 dayz" landed on the page's own control without the model. "Could
- * you please click on 30 days for me" - the same request, politely - did
- * not: the exact-name paths take a leading verb off and nothing else, so the
- * courtesy became part of the name and matched nothing. It went to the model
- * instead, which is slower and, on a 3B, likelier to be wrong. Manners made
- * the tool worse, which is the wrong way round.
- *
- * Only framing is removed, never content. Everything here is a phrase that
- * carries no information about what to do: a greeting, a hedge, a way of
- * asking rather than a thing to ask for. The stripping repeats until nothing
- * more comes off, because these stack - "hey, could you please just..." - and
- * stops there; whatever is left is the request, untouched.
+/* The instruction with the conversation taken off: greetings, hedges and
+ * "please" at either end. Repeated until nothing more comes off, since they
+ * stack; the content is never touched.
  */
 const COURTESY_LEAD = new RegExp("^\\s*(?:"
   + "hey|hi|hello|ok|okay|so|um|well|now|just|kindly|please|pls|plz|thanks"
@@ -2769,38 +2352,27 @@ const COURTESY_LEAD = new RegExp("^\\s*(?:"
   + "|(?:i|id|i'd)\\s+(?:want|need)\\s+(?:to\\s+)?see"
   + "|let(?:'|\u2019)?s|lets|help\\s+me|try\\s+to|go\\s+ahead\\s+and|for\\s+me"
   + ")\\b[\\s,:]*", "i");
-// A separator is required before the tail, and "ok" is not in it. Without
-// the separator "find drought outlook" lost its last two letters to the
-// "ok" alternative and searched for "drought outlo" - a word ending in a
-// courtesy is not a courtesy.
+// A separator before the tail, and no "ok": "outlook" must not lose "ok".
 const COURTESY_TAIL = new RegExp("(?:^|[\\s,])+(?:"
   + "for\\s+me|please|pls|plz|thanks|thank\\s+you|thx|if\\s+(?:you\\s+)?can"
   + "|if\\s+possible|would\\s+you"
   + ")\\s*[.!?]*\\s*$", "i");
 function plainlyPut(instruction) {
   let t = String(instruction || "").trim();
-  // Bounded. A request made entirely of courtesy would otherwise strip to
-  // nothing and the loop would spin on the empty string.
+  // Bounded, in case the whole request is courtesy.
   for (let i = 0; i < 6; i++) {
     const before = t;
     t = t.replace(COURTESY_LEAD, "").replace(COURTESY_TAIL, "").trim();
     if (t === before || !t) break;
   }
-  // "Turn the map off" is "turn off the map": the state said last, where no
-  // rule reading on and off looked. It answered "Map was already true".
+  // "Turn the map off" becomes "turn off the map".
   t = t.replace(/^(\s*(?:please\s+)?(?:turn|switch))\s+((?:(?!\bto\b)[^,])+?)\s+(on|off)\s*$/i, "$1 $3 $2");
-  // Nothing left means it was all manners. The original is better than the
-  // empty string - it at least reaches a path that can say so.
+  // Nothing left: fall back to the original.
   return t || String(instruction || "").trim();
 }
 
-/* Everyday ways of asking for something on, off, open or shut, put the
- * plain way before anything reads them. On City-FIDAP "get rid of the
- * bridges", "remove the police stations", "I want to see the police
- * stations", "put the stream gauges on the map", "school off" and "minimize
- * infrastructure" all came back "nothing matched": none of them carried a
- * verb the agent knew, so nothing on the page was ever tried - and "take
- * the stream gauges off the map" was looked up as a USGS gauge.
+/* Everyday ways of asking for something on, off, open or shut, rewritten
+ * plainly ("get rid of the bridges" -> "turn off the bridges").
  */
 const SAID_PLAINLY = [
   [/^(?:get\s+rid\s+of|take\s+away|stop\s+showing|do\s+not\s+show|don'?t\s+show|no\s+more)\s+(.+)$/i, "turn off $1"],
@@ -2814,15 +2386,13 @@ const SAID_PLAINLY = [
 ];
 // A phrasal verb's own "on" or "off": "log off", "sign on", "drop off".
 const PHRASAL_LEAD = /^(?:log|sign|drop|kick|back|take|put|set|carry|go|come|cut|pass|hold|write|lay|jump|hop|try|call|top|tip|bring|let|dim|cool|ease|level|pay|rip|round|sell|wear|work|play|show|turn|switch|check|move|get|keep|hang|head|start|log)\b/i;
-// Which of these the request needs the page's names for: a bare "add" or
-// "remove" is a layer only where the page has no Add or Remove of its own,
-// and "lights off" is the control's name where one is called that.
+// Which of these need the page's names: a bare "add" or "remove" is a layer
+// only where the page has no Add or Remove control.
 function needsNamesToRestate(text) {
   const t = plainlyPut(text);
   return /^(?:add|remove)\s/i.test(t) || /\s(?:on|off)$/i.test(t) || bareName(t);
 }
-// A control's name and nothing else - "buildings" - is a press of it, where
-// the page has one called exactly that. Short, no verb, not a question.
+// A bare control name ("buildings") is a press of it, where one is called that.
 function bareName(t) {
   const words = String(t || "").trim().split(/\s+/);
   return words.length >= 1 && words.length <= 4 && !CONTROL_VERB.test(t) && !QUESTION_LED.test(t) && !/[?]/.test(t);
@@ -2844,10 +2414,8 @@ function restateRequest(text, labels = []) {
   return t;
 }
 
-// "Off" after turning or switching is the verb's, as "on" always is. Kept as
-// a word, "turn off the buildings" asked for a control called both
-// buildings and off, matched nothing, and the layer could never be turned
-// off. Only after one of those verbs: a setting called Off is still named.
+// "off" after turn or switch is part of the verb, like "on"; a setting called
+// Off is still a name.
 const OFF_PARTICLE = /\b(?:turn|turned|switch|switched|toggle|flip|shut)\b(?:\s+\S+){0,4}?\s+off\b/i;
 function meaningfulWords(text) {
   const words = meaningfulWordsAll(text);
@@ -2856,26 +2424,12 @@ function meaningfulWords(text) {
 function meaningfulWordsAll(text) {
   return foldAccents(spelledUnits(text))
     .toLowerCase()
-    // A possessive is the word: "today's fires" left a word "s" over, which
-    // matched nothing and sank the press of "today".
+    // A possessive is the word ("today's" -> "today").
     .replace(/([a-z])['’]s\b/g, "$1")
     .split(/[^a-z0-9]+/)
-    // A lone digit is a word. Dropping anything shorter than two characters
-    // turned "7-day anomaly" into "day anomaly", which matched a Current Data
-    // Layer box and typed the rest into it - while the 7-day button sat right
-    // there. On a river page the number is the whole distinction: 1-day,
-    // 3-day and 7-day are different questions, and 30-day survived only by
-    // having two digits.
-    // A single character can be the whole label: "x" closes a panel on half
-    // the federal estate, and dropping it left "click x" with no words at all
-    // and nothing to match. Letters and digits both, since a lone "a" or "an"
-    // is a stop word already.
-    // A transposed stop word is still a stop word. "shwo teh legend" kept
-    // "teh" as a content word, so the request had three words against a
-    // two-word label and could not match anything - a typo in the word that
-    // carries the least meaning was costing the whole request. Only
-    // transpositions, which is what these actually are; a general fuzzy
-    // match here would swallow "for" into "far" and "the" into "they".
+    // Single characters are kept: a lone digit ("7-day") or letter ("x" closes a
+    // panel). A transposed stop word ("teh") is still a stop word; only
+    // transpositions, so "for" is not "far".
     .filter((w) => (w.length > 1 || /^[a-z0-9]$/.test(w))
       && !STOP_WORDS.has(w) && !transposedStopWord(w));
 }
@@ -2895,73 +2449,36 @@ function transposedStopWord(word) {
   return TRANSPOSED_STOPS.has(String(word || "").toLowerCase());
 }
 
-// How well one control's label answers the instruction. Whole-phrase hits
-// score far above scattered word hits, so "year to date" prefers a control
-// actually labelled "Year to date" over one merely containing "date".
-// Naming an end state, not a one-off press: "enable the layer" is not done
-// until the layer is on, where "click the button" is done when it is pressed.
+// Naming an end state ("enable the layer") is done when the state holds,
+// not when something is pressed.
 const STATE_COMMAND = /\b(enable|disable|select|check|uncheck|tick|turn\s+(on|off)|switch\s+(on|off))\b/i;
 
-// Asking to be told something, rather than asking for something to be done.
-// These end in an answer or in nothing; they never end in a list of buttons,
-// and "explain this data" came back offering five links to press.
-/* Is this a question about what the page says?
- *
- * The first form is unambiguous: explain, describe, what is. The second is
- * the one that was missing. "is the flow shown here high or low for this
- * time of year" is as plainly a question about the page as "what is this
- * river doing right now" - and the second was read and answered correctly
- * while the first went to the controls, where a 3B checked a box called
- * "Field measurements" and reported that as the answer.
- *
- * A yes/no or "which" question is not always about the page, though. "is
- * my tap at risk" wants the water utilities section; "is it safe to take
- * the boat out" wants the marine forecast. What separates them is whether
- * the question points at what is in front of it - shown here, this map,
- * right now, the current alerts. Without that, it stays with the controls,
- * where going somewhere is still possible.
+// Asking to be told something, not for something to be done: these end in an
+// answer, never a list of buttons.
+/* Is this a question about what the page says? Explain, describe and "what
+ * is" are; a yes/no or "which" question is when it points at what is in
+ * front of it (shown here, this map, right now).
  */
-// "Read this page" is a request to read, not a control to find. Taken for
-// a command, a 3B spent 110 seconds choosing a radar site to click on a page
-// it had been asked to describe.
+// "Read this page" is a request to read, not a control to find.
 const ASKING_TO_READ_PLAINLY =
   /^\s*(?:please\s+)?(?:explain|describe|summari[sz]e|interpret|tell\s+me|read\s+(?:me\s+)?(?:this|the|what)\b|what\s+(?:is|are|does|do)\b|how\s+(?:much|many)\b|why\b)/i;
-// Including one that opens on a preposition. "At what gage height does this
-// location reach minor flood stage" was taken for a command, and the model
-// pressed a graph control instead of reading the flood stages off the page.
+// Also a question opening with a preposition ("At what gage height...").
 const A_QUESTION =
   /^\s*(?:please\s+)?(?:(?:at|in|on|by|from|to|for|of|with|under|after|before|since|until|above|below)\s+(?:what|which|how|when|where|whom)\b|(?:is|are|was|were|does|do|did|has|have|which|what|how|where|when|who|why|can\s+you\s+tell)\b)/i;
 // A request whose action depends on something it must first find out.
 const IS_CONDITIONAL =
   /^\s*(?:only\s+)?(?:if|when(?:ever)?|unless)\b|\b(?:otherwise|or\s+else|unless|depending\s+on|if\s+(?:it|there|the|this|that)\b)/i;
 
-// What a reader says when the page it was given does not hold the answer.
-// The read prompt asks for exactly this sentence; the rest are the ways a
-// small model says it anyway.
+// What a reader says when the page does not hold the answer: the sentence
+// the read prompt asks for, and the ways a small model says it anyway.
 const PAGE_DOES_NOT_SAY =
   /\b(?:not\s+on\s+this\s+page|(?:does|do)\s*n[o']t\s+(?:say|show|answer|mention|provide|include|contain)|(?:is|are)\s*n[o']t\s+(?:shown|mentioned|provided|given|available)|no\s+(?:information|data|values?)\s+(?:about|on|for)|cannot\s+(?:tell|be\s+determined|determine|answer)|can'?t\s+(?:tell|answer|determine)|not\s+enough\s+information)\b/i;
-// A question about what I should do is asking to be taken somewhere. "who
-// do I email about a mistake on this map" pointed at the map and was read,
-// and a 3B answered it with a phone schedule from the page footer while the
-// Contact Us link sat on the menu.
+// "What should I do" asks to be taken somewhere (a Contact link), not read.
 const ASKING_WHAT_I_DO = /\b(?:do|can|should|could|would|will|must)\s+i\b|\bi\s+(?:need|want|have)\s+to\b/i;
-// Any question is read first now, pointing at the page or not. "how far back
-// does the discharge record go", "where exactly is this gauge located" and
-// "is the latest reading provisional" all have their answers written on the
-// page, and all three went to the controls - a 3B pressed Change time span,
-// a data table and Subscribe to WaterAlert. Requiring the question to point
-// at the page was protecting "is my tap at risk" from being read, and since
-// a reading that finds no answer now falls through to the controls, reading
-// first costs that kind of question one turn rather than its answer.
-/* Whether a reader's reply is an admission and nothing more.
- *
- * Any sentence saying the page does not say something used to send the run
- * on to the controls. A 3B hedges as a matter of course - "the page does not
- * give the exact start date, but discharge data is listed from 1972-06-09"
- * - and that is an answer with a caveat, which was being thrown away for the
- * caveat: "how far back does the discharge record go" read the page, called
- * it unanswered, and pressed Change time span. Only a reply that admits and
- * carries nothing else - no figure, no "but" - is treated as no answer.
+// Any question is read first, pointing at the page or not; a reading that
+// finds no answer falls through to the controls.
+/* Whether a reader's reply only admits it has no answer. A hedged answer ("the
+ * page does not say exactly, but ... 1972") is still an answer.
  */
 function admitsNoAnswer(text) {
   const t = String(text || "").trim();
@@ -2972,25 +2489,13 @@ function admitsNoAnswer(text) {
   return !carries;
 }
 
-// A source named up front is still a question. "According to this week's
-// drought summary, what weather pattern continued" and "according to the
-// national hydrologic discussion, where is coastal flooding expected" were
-// taken for commands - every word of "Drought Summary" was in the request -
-// and the link was clicked instead of the page being read.
+// "According to X, ..." is still a question about the page, not a press of X.
 const NAMED_SOURCE = /^\s*(?:according\s+to|based\s+on|per)\s+[^,?]{1,80},\s*/i;
-// And "which X can I see" asks what the page offers, not what to do: "which
-// regions can I view separate drought maps for" clicked Regions instead of
-// listing them. "What can I do here" stays a request about doing.
-// "What sectors can I choose from" is the same question as "which".
-// Round 13 went further: "what can I search stations by", "which filters
-// would I use to find how much funding my state got" and "what can I do on
-// this page" all have their answers on the page, and a 4B shown controls
-// for them pressed Search, typed into the keyword box and searched "Award
-// Data". So any which/what question with an "I" in it reads first; a
-// reading that finds nothing still falls through to the controls.
+// "Which X can I see" and other which/what questions with an "I" ask what
+// the page offers: read first, falling through to the controls if the reading
+// finds nothing. "What can I do here" stays a request about doing.
 const WHICH_CAN_I = /^\s*(?:please\s+)?(?:which|what)(?:\s+[\w'’-]+){0,3}?\s+(?:can|could|would|should|do)\s+i\b/i;
-// A count or an amount is read, whoever is doing the clicking: "how many
-// times should I click the search button" is answered on CDEC's page - once.
+// A count or an amount is read ("how many times should I click search").
 const HOW_MUCH = /^\s*(?:please\s+)?how\s+(?:many|much|often|long)\b/i;
 const ASKING_TO_READ = {
   test: (s) => {
@@ -3007,23 +2512,18 @@ function saidWordForWord(label, said) {
   const flatOf = (t) => ` ${foldAccents(String(t || "")).toLowerCase().replace(/[^a-z0-9]+/g, " ").trim()} `;
   const own = flatOf(label);
   const n = own.trim().split(" ").length;
-  // Said with its small words, or three words and more in order: "back 1
-  // day" names Back 1 Day over the Day list. Two plain words are not enough
-  // - "flood inundation" is the panel's title and the layer's name both.
+  // Said with its small words, or three or more words in order. Two plain words
+  // are not enough ("flood inundation" is both a panel title and a layer).
   return n >= 2 && (n > meaningfulWords(String(label || "")).length || n >= 3) && flatOf(said).includes(own);
 }
 function scoreControl(control, words, phrase, opts = {}) {
   const label = foldAccents(control.label || "").toLowerCase();
   if (!label) return 0;
-  // A hidden input cannot be clicked, typed into or seen. Five of them sat in
-  // the candidate list on mywaterway.epa.gov, tied with the real search box,
-  // and one tie-break away from being "the control you asked for".
+  // A hidden input cannot be clicked, typed into or seen.
   if (String(control.type || "").toLowerCase() === "hidden") return 0;
   let score = 0;
   if (phrase && label.includes(phrase)) score += 10 + phrase.length / 10;
-  // The trailing "(Step 1 of 3 Location Parameters)" is where a control is,
-  // not what it is: "go to the next step" tied every control in the step
-  // with the Next button.
+  // A trailing "(Step 1 of 3 ...)" says where a control is, not what it is.
   const own = label.replace(/\s*\([^()]*\)\s*$/, "") || label;
   let ownHits = 0;
   for (const w of words) {
@@ -3033,12 +2533,8 @@ function scoreControl(control, words, phrase, opts = {}) {
     if (hit === "exact") score += inName ? 2 : 1;
     else if (hit === "fuzzy") score += inName ? 1.5 : 0.75; // below exact, never instead of it
   }
-  // A one-word name that is itself in the request: "use UTC time" names the
-  // UTC radio, not its neighbour "User (UTC-08:00)" nor a Sort list with a
-  // Time option.
-  // Only where the rest of the request is the control's own group ("time"
-  // is the timeZone group): a word left over for another control to cover
-  // keeps the tie, as before.
+  // A one-word name that is itself in the request ("use UTC time" names the UTC
+  // radio), when the rest of the request is the control's own group.
   const oneWord = own.trim();
   if (oneWord.length >= 3 && !/[\s]/.test(oneWord) && !CONTROL_VERB.test(oneWord) && words.includes(oneWord)) {
     const groupName = String(control.name || "").replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[_-]+/g, " ").toLowerCase();
@@ -3046,18 +2542,10 @@ function scoreControl(control, words, phrase, opts = {}) {
     if (others.every((w) => wordMatchesText(w, groupName))) score += 4;
   }
   if (label === phrase) score += 10;
-  // A name said word for word, small words and all: "zoom in on the map"
-  // names Zoom in, and with "in" dropped it lost to "Reset map zoom and
-  // position" on the two words "zoom" and "map".
+  // A name said word for word, small words included ("zoom in").
   if (opts.said && saidWordForWord(control.label, opts.said)) score += 10;
-  // The domain's words for the same thing, as whole phrases. The loop above
-  // asks word by word and multi-word synonyms cannot answer it, so "show me
-  // the water level" scored nothing against "Gage height, feet" and "where
-  // are the numbers" nothing against "Data Tables" - both of them the
-  // page's own name for exactly what was asked for.
-  //
-  // Scored like a fuzzy word hit and no higher: a page using the word
-  // somebody typed must still beat one using a synonym of it.
+  // The domain's multi-word synonyms, as whole phrases ("water level" is "Gage
+  // height"). Scored like a fuzzy hit, so the page's own word still wins.
   if (phrase) {
     const asked = conceptsInPhrase(phrase);
     if (asked.size) {
@@ -3067,27 +2555,16 @@ function scoreControl(control, words, phrase, opts = {}) {
       if (shared) score += 1.5 * shared;
     }
   }
-  // Compared the same way on both sides. The instruction's phrase has its
-  // filler words stripped - "Secretary of Energy" arrives as "secretary
-  // energy" - while the label kept its "of", so an exact match never
-  // registered and the control named word for word tied with "Deputy
-  // Secretary of Energy". Whole-label matches are the strongest signal a
-  // page offers and were the one thing not being recognised.
+  // Compared with filler stripped on both sides, so a label named word for word
+  // registers as a whole-label match.
   if (phrase && meaningfulWords(control.label || "").join(" ") === phrase) score += 10;
-  // The same comparison with the verb taken off both sides. "Enable" is not
-  // in the stop list - "click" and "select" are - so the phrase stayed
-  // "enable flood inundation" and could never equal a label reading "Flood
-  // Inundation". The whole-label bonus, the strongest signal there is, was
-  // silently unavailable to every instruction beginning with a verb the stop
-  // list happened to miss: a gauge-table checkbox called "Major Flood"
-  // outscored the control named word for word, 5 to 4.
+  // The same with the verb taken off both sides ("enable flood inundation" vs
+  // "Flood Inundation").
   const subjectOnly = (ws) => ws.filter((w) => !verbFamily(w) && !CONTROL_VERB.test(w)).join(" ");
   const askedFor = subjectOnly(words);
   if (askedFor && subjectOnly(meaningfulWords(control.label || "")) === askedFor) score += 10;
-  // A dropdown's label is often a category ("Variable") while the thing the
-  // user actually named is one of its options ("Precipitation"), so options
-  // count too - scored below a label hit, since naming the option is a
-  // slightly weaker signal about which control was meant.
+  // Options count too (a "Variable" dropdown holding "Precipitation"), scored
+  // below a label hit.
   for (const o of control.options || []) {
     const text = String(o.text || o.value || "").toLowerCase();
     if (!text) continue;
@@ -3098,54 +2575,28 @@ function scoreControl(control, words, phrase, opts = {}) {
   // A low-confidence row is a cursor:pointer guess, not a known control.
   if (control.confidence === "low") score -= 1.5;
 
-  // Between two controls of the same name, the one on the screen. Federal
-  // sites carry their search twice - header and collapsed mobile menu - and
-  // document order picked the mobile one, so usa.gov typed into a field
-  // nobody could see and the page did nothing at all. Small, and smaller
-  // still where something is known to open it: a layer behind a panel is
-  // hidden too, and reaching those is the entire point of the disclosure
-  // work, so this must not outweigh a genuine name match.
+  // Between two controls of the same name, the visible one (sites carry their
+  // search twice). A small penalty, smaller when something opens it, so it never
+  // outweighs a real name match.
   if (score > 0 && control.hidden) score -= control.revealedBy ? 0.5 : 2;
 
-  // A panel already open is not the thing to press. On water.noaa.gov the
-  // accordion titled "Flood Inundation" carries both words, where the layer
-  // checkbox inside it is labelled only "INUNDATION" - fourteen against five
-  // - so the title won every time and all it does is open and shut the
-  // panel. Closed, it is exactly what needs pressing, so this applies only
-  // once it is open, and only where an end state was asked for.
-  // Not a penalty - a disqualification. Ten points off was not enough for
-  // "select flood inundation", where "select" is a stop word so the phrase
-  // reduces to exactly the title's own wording and it scores higher still.
-  // An open panel's title is not something that can be switched on, at any
-  // score. Closed, it is exactly what needs pressing, so this applies only
-  // once it is open.
+  // An open panel's title is not something to switch on: disqualified when an
+  // end state was asked for (water.noaa.gov's "Flood Inundation" accordion vs
+  // its layer checkbox). Closed, it is exactly what needs pressing.
   if (opts.wantsState && control.opensPanel && control.expanded === true) return 0;
 
-  // A thing you can switch on beats a thing you can only navigate to, when
-  // both are called the same. water.noaa.gov has "Flood Inundation Mapping"
-  // as a navbar link and as a map layer, and the link kept winning - so
-  // "enable flood inundation" left the page instead of turning anything on,
-  // and "enable snow water equivalent" offered five nav links. The layer is
-  // what was meant: a link cannot be enabled.
-  // Only among controls that matched something: a free gift to every select
-  // on the page let a Basemap dropdown that matched no word at all outrank a
-  // button the instruction actually named.
+  // Something you can switch on beats a link of the same name (a navbar link vs
+  // a map layer). Only among controls that matched a word.
   const kind = String(control.kind || "").toLowerCase();
   const type = String(control.type || "").toLowerCase();
-  // Only for a control named by its own words: a list matched by nothing
-  // but its "(Step 1 of 3)" context is not what was asked to be switched.
+  // Only for a control named by its own words, not by its step context.
   if (score > 0 && ownHits > 0 && (type === "checkbox" || type === "radio" || kind === "checkbox"
       || kind === "select" || (control.options && control.options.length))) {
     score += 3;
   }
 
-  // The same principle one step along: where the instruction carries text to
-  // put somewhere, a control that can hold text beats one that cannot. On
-  // mywaterway.epa.gov "search for smith river" tied the search box against a
-  // submit button and a drawer-opening button, all on the word "search", and
-  // the tie went to whichever came first in the document - so the query was
-  // never typed anywhere. A button cannot be typed into, exactly as a link
-  // cannot be enabled.
+  // Where the request carries text, a control that can hold text beats one that
+  // cannot (a search box over its submit button).
   if (score > 0 && opts.wantsText) {
     if (TEXT_INPUT_KINDS.has(type) || kind === "textarea") score += 4;
     else if (kind === "button" || type === "submit" || type === "button") score -= 1;
@@ -3153,31 +2604,16 @@ function scoreControl(control, words, phrase, opts = {}) {
   return score;
 }
 
-// Typo tolerance for control matching.
-//
-// editDistance and allowedTypos already existed, but only the data side used
-// them - states, cities, measurements. Every control matcher compared
-// exactly, so "selct thudnerstorms" found nothing at all while "select
-// thunderstorms" worked. The same slip that was forgiven when asking about a
-// river was fatal when operating the page, which is the wrong way round given
-// driving the site is the primary job.
-//
-// Exact matches are always tried first and scored higher, so correct spelling
-// can never lose to a fuzzy hit elsewhere.
-// Control matching gets a slightly more permissive budget than data matching.
-// Data compares against a global vocabulary where "stage" and "state" are one
-// edit apart and mean different things, so short words must match exactly.
-// Control compares against the labels of one specific page, where the risk of
-// a four-letter collision is far lower and the cost of refusing "zom in" is
-// an action that simply does not happen.
+// Typo tolerance for controls. Exact matches are tried first and score
+// higher. A slightly larger budget than for data words: labels on one page
+// collide less, and refusing "zom in" means nothing happens.
 function controlTypoBudget(word) {
   if (word.length < 4) return 0;
   if (word.length < 6) return 1;
   return word.length >= 9 ? 2 : 1;
 }
 
-// Which concepts a word belongs to, from the domain vocabulary. Built once,
-// lazily, because ENV_VOCAB loads alongside this file.
+// Which concepts a word belongs to, from ENV_VOCAB, built once on first use.
 let SYNONYM_INDEX = null;
 let SYNONYM_PHRASES = null;
 function synonymGroupsFor(word) {
@@ -3193,16 +2629,13 @@ function synonymGroupsFor(word) {
     try {
       const v = (typeof ENV_VOCAB !== "undefined" && ENV_VOCAB) || {};
       SYNONYM_PHRASES = new Map();
-      // Both tables: what a gauge measures, and what the page itself
-      // offers. Only the first was indexed, so every request phrased in
-      // terms of the interface - the legend, the table, the download, the
-      // log scale - had no vocabulary at all behind it.
+      // Both tables: what a gauge measures and what the page offers (legend, table,
+      // download...).
       for (const [group, words] of Object.entries(v.conceptGroups || v.parameters || {})) {
         for (const phrase of words || []) {
           const t = String(phrase).toLowerCase().trim();
-          // Single words go in the index. A multi-word synonym is kept whole
-          // and looked for in the text as a phrase - splitting it would make
-          // "water" alone stand for water temperature, which it does not.
+          // Multi-word synonyms are kept whole, or "water" alone would mean water
+          // temperature.
           if (!/\s/.test(t)) add(t, group);
           else {
             if (!SYNONYM_PHRASES.has(group)) SYNONYM_PHRASES.set(group, []);
@@ -3216,23 +2649,10 @@ function synonymGroupsFor(word) {
 }
 
 /* Which concepts a whole phrase names, single words and multi-word names
- * alike.
- *
- * synonymGroupsFor only ever saw one word. Multi-word synonyms - "water
- * level", "the numbers", "chart key", "date range" - are kept whole on
- * purpose, because splitting them would make "water" alone stand for water
- * temperature, and they were only ever consulted once some *other* word in
- * the request had already resolved. So a request made entirely of a
- * multi-word synonym resolved to nothing at all: "show me the water level"
- * found no concept, and the page's "Gage height" was unreachable to the
- * commonest way of asking for it.
- *
- * Longest first, and a matched phrase consumes its words, so "water level"
- * is one concept rather than "water" and "level" separately.
+ * alike. Longest first; a matched phrase consumes its words.
  */
-// The request's own words that the concepts it named do not account for.
-// Framing words are not content: "where are the numbers" is the numbers,
-// asked as a question, and "the flow is doing" is not the flow.
+// Words of the request its named concepts do not cover. Framing words are not
+// content ("where are the numbers" is the numbers).
 const CONCEPT_FRAMING = new Set([
   "where", "what", "whats", "which", "how", "here", "there", "now", "today",
   "page", "site", "map", "chart", "graph", "data", "value", "values", "current",
@@ -3251,11 +2671,7 @@ function leftOverOfConcepts(text, groups) {
   });
 }
 
-// Built once, from a vocabulary that does not change while the extension
-// runs. This is called at least twice per control scored - once for the
-// request, once for that control's own label - so on a page of a hundred
-// controls a single instruction was rebuilding and re-sorting the same
-// thirty-odd phrases several hundred times over.
+// Built once: called for the request and every control's label.
 let ALL_CONCEPT_PHRASES = null;
 function allConceptPhrases() {
   if (!ALL_CONCEPT_PHRASES) {
@@ -3296,23 +2712,14 @@ function wordMatchesText(rawWord, rawText) {
   const text = foldAccents(spelledUnits(rawText)).toLowerCase();
   if (!word || !text) return false;
   const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  // A short word matching by prefix is noise. "Go to mayaguez tide gauge"
-  // offered a USAGov footer link and a webmaster address, because "go"
-  // prefix-matched "Government" and "gov" - the only word of four that
-  // matched anything, and the one word that carried no meaning.
+  // Short words match whole words only ("go" is not "Government").
   const boundary = word.length <= 3 ? "\\b" : "";
   if (new RegExp(`\\b${escaped}${boundary}`).test(text)) return "exact";
 
-  // A plural is the same word. "Set the time span to 7 day" against an option
-  // reading "7 days" matched only the digit, because \bday\b does not match
-  // "days" - so it tied with "1 day", which won on document order. Someone
-  // typing "30 day" and someone typing "30 days" mean the same thing, and
-  // these sites write spans both ways on the same page.
-  // And the -ies and -es plurals: "turn on care facility" against Care
-  // Facilities matched nothing at all.
+  // Plurals are the same word ("7 day" vs "7 days", "facility" vs "facilities").
   const others = [word.endsWith("s") ? word.slice(0, -1) : `${word}s`];
-  // "Hourly" is "1 hr", "daily" is "Day": a period's forms are one word.
-  // An abbreviation only after a number - "min temperature" is a minimum.
+  // A period's forms are one word ("hourly" is "1 hr"). An abbreviation counts
+  // only after a number ("min temperature" is a minimum).
   const family = PERIOD_FORMS.find((f) => f.includes(word));
   if (family) {
     for (const f of family) {
@@ -3331,16 +2738,13 @@ function wordMatchesText(rawWord, rawText) {
     if (new RegExp(`\\b${esc}\\b`).test(text)) return "exact";
   }
 
-  // People close up compounds that a page spaces out, and the reverse.
-  // "Dewpoint" and "Dew Point/Humidity" are the same thing, and matching
-  // token against token never sees it. Long words only: closing up the
-  // spaces makes short ones match almost anything.
+  // Closed-up and spaced compounds match ("Dewpoint" vs "Dew Point"), for long
+  // words only.
   if (word.length >= 5 && String(text).replace(/[^a-z0-9]+/g, "").includes(word.replace(/[^a-z0-9]+/g, ""))) {
     return "exact";
   }
 
-  // A multi-word value ("30 days", "year to date") never matches a single
-  // token, so it needs a sliding window across the text instead.
+  // A multi-word value needs a sliding window across the text.
   if (/\s/.test(word)) {
     const parts = word.split(/\s+/);
     const tokens = String(text).split(/[^a-z0-9]+/).filter(Boolean);
@@ -3352,20 +2756,15 @@ function wordMatchesText(rawWord, rawText) {
     return false;
   }
 
-  // The domain's own words for the same thing. ENV_VOCAB has held these
-  // since the beginning - discharge is streamflow is flow is cfs, gage height
-  // is stage - and nothing matching a control ever consulted it, so a page
-  // saying "Discharge" was unreachable to anyone who said "flow". Ranked as
-  // a fuzzy hit, never as an exact one, so a page that uses the word you
-  // typed always wins over one that uses a synonym of it.
+  // ENV_VOCAB synonyms (flow is discharge, stage is gage height), ranked as a
+  // fuzzy hit so the page's own word wins.
   const groups = synonymGroupsFor(word);
   if (groups.size) {
     for (const token of String(text).split(/[^a-z0-9]+/)) {
       if (!token || token === word) continue;
       for (const g of synonymGroupsFor(token)) if (groups.has(g)) return "fuzzy";
     }
-    // And the multi-word names of the same concept: "stage" is gage height,
-    // "swe" is snow water equivalent, "conductivity" is specific conductance.
+    // And the concept's multi-word names ("swe" is snow water equivalent).
     const flat = String(text).replace(/[^a-z0-9]+/g, " ").trim();
     for (const g of groups) {
       for (const phrase of (SYNONYM_PHRASES && SYNONYM_PHRASES.get(g)) || []) {
@@ -3376,8 +2775,7 @@ function wordMatchesText(rawWord, rawText) {
 
   for (const token of String(text).split(/[^a-z0-9]+/)) {
     if (!token) continue;
-    // The longer of the two sets the budget: matching "sat" against
-    // "satellite" is not a typo, it is a different word.
+    // The longer word sets the budget: "sat" vs "satellite" is not a typo.
     const allowed = controlTypoBudget(token.length > word.length ? token : word);
     if (!allowed) continue;
     if (Math.abs(token.length - word.length) > allowed) continue;
@@ -3386,37 +2784,24 @@ function wordMatchesText(rawWord, rawText) {
   return false;
 }
 
-// Which instruction words a control's label or options actually account for.
-// Used to let several controls divide one instruction between them.
+// Which instruction words a control accounts for, so several controls can
+// divide one instruction.
 function wordsCoveredBy(control, words) {
   const label = foldAccents(control.label || "").toLowerCase();
   const optionText = [...(control.options || []), ...(control.childOptions || [])]
     .map((o) => foldAccents(o.text || o.value || "").toLowerCase()).join(" ");
-  // A control's own name attribute too: "time" in "use UTC time" is the
-  // timeZone group the UTC radio belongs to, not a second control.
+  // Including the control's name attribute ("time" in "use UTC time" is the
+  // timeZone group).
   const groupName = String(control.name || "").replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[_-]+/g, " ").toLowerCase();
   const hay = `${label} ${optionText} ${groupName}`;
   const hit = words.filter((w) => wordMatchesText(w, hay));
-  // A control matched only by the instruction's verb has not been matched.
-  // "Enable snow depth" clicked a control literally labelled "Enabled" -
-  // covered by the word "enable" and nothing else - alongside a nav link
-  // called National Snow Analysis, and left "depth" unaccounted for.
+  // A control matched only by the verb has not been matched ("enable" vs
+  // "Enabled").
   const subject = hit.filter((w) => !verbFamily(w) && !CONTROL_VERB.test(w));
   if (subject.length) return hit;
 
-  // Unless the control is genuinely called that. "Close", "Search",
-  // "Download", "Reset" and "Clear" are ordinary button names as well as
-  // verbs, and the rule above made every one of them permanently
-  // unreachable - "click Close" matched nothing on three of five federal
-  // sites tested. A label that IS the word is the strongest signal there is,
-  // not the weakest. Still strict: the whole label has to be that word, so
-  // "Enabled" is not reached by "enable", which is the case the rule exists
-  // for.
-  // Compared word for word, with filler dropped from the label too. The
-  // whole-label escape hatch tested the raw text, so a control called "Close
-  // button" could never be reached: the instruction reduces to "close", the
-  // label to the string "close button", and the two never matched. Any label
-  // carrying a filler word - button, option, tab - was in the same position.
+  // Unless the whole label is that word: "Close", "Search", "Reset" are button
+  // names too. Compared word for word with filler dropped ("Close button").
   const bareWords = meaningfulWords(label);
   if (bareWords.length && bareWords.every((w) => hit.includes(w))) return hit;
   return [];
@@ -3426,20 +2811,12 @@ function wordsCoveredBy(control, words) {
 function matchOption(control, words) {
   const options = control.options || [];
   if (!options.length) return null;
-  // Weighed, not first-past-the-post. This took the first option where any
-  // single word matched, so "set the time span to 30 day" picked "1 day" -
-  // the first option in the list, matched on the word "day" alone, with the
-  // number that was the entire point of the instruction ignored. Every
-  // option is scored, and an option matched whole beats one matched in part.
+  // Every option is scored and a whole match beats a partial one ("30 day"
+  // must not pick "1 day" on the word "day").
   const phrase = words.join(" ");
-  // A word that names the dropdown does not name an option in it. "Show only
-  // the lower basin reservoirs" against a Basin select holding All basins,
-  // Upper Colorado and Lower Colorado chose All basins - "basin" matched it
-  // as well as "lower" matched Lower Colorado, and the tie went to whichever
-  // came first. "Basin" is what the request called the dropdown; only
-  // "lower" was choosing within it. The label as inventoried carries the
-  // option texts too, so they come off it first to leave the control's own
-  // name.
+  // A word that names the dropdown does not name an option ("lower basin" in a
+  // Basin select picks Lower Colorado). The option texts come off the label
+  // first.
   const ownName = (() => {
     let t = ` ${String(control.label || "").toLowerCase()} `;
     for (const o of options) {
@@ -3466,8 +2843,7 @@ function matchOption(control, words) {
   return bestScore > 0 ? best : null;
 }
 
-// What the instruction wants done to a checkbox. Absent an explicit verb,
-// ticking is the safer reading: someone naming a filter usually wants it on.
+// What to do to a checkbox; with no verb, tick it.
 const TURN_ON = /\b(turn on|enable|activate|show|tick|check|add|include|display|select)\b/i;
 const TURN_OFF = /\b(turn off|disable|deactivate|hide|untick|uncheck|remove|exclude|clear|deselect|unselect)\b/i;
 
@@ -3477,13 +2853,9 @@ function checkboxIntent(instruction) {
   return true;
 }
 
-// The text to type. A quoted string is unambiguous; otherwise whatever
-// follows a search cue is the query, since "search for Boise" means Boise and
-// not "search for". Falling back to the leftover words handles "Boise in the
-// search box".
-// Words that name the control rather than anything to put in it. "Open the
-// search box" is a request to open it; taking "box" as the query and typing
-// that is a confidently wrong action.
+// The text to type: a quoted string, else what follows a search cue, else the
+// leftover words. CONTROL_NOUNS name the control, not its content ("open the
+// search box").
 const CONTROL_NOUNS = /\b(box|bar|field|input|form|textbox|text box|widget|control|panel)\b/gi;
 
 function valueToType(instruction, control) {
@@ -3515,8 +2887,7 @@ function toolCallFor(control, words, instruction = "") {
   const kind = String(control.kind || "").toLowerCase();
   const type = String(control.type || "").toLowerCase();
 
-  // A custom segmented control: the option named is a child element, and
-  // pressing the container that holds all four does nothing at all.
+  // A custom segmented control: press the named child, not the container.
   if (control.childOptions && control.childOptions.length) {
     const pick = matchOption({ options: control.childOptions }, words);
     const chosen = pick && control.childOptions.find((o) => o.text === pick.text);
@@ -3525,31 +2896,22 @@ function toolCallFor(control, words, instruction = "") {
 
   if (kind === "select" || (control.options && control.options.length)) {
     const option = matchOption(control, words);
-    // A dropdown named without naming a value. "Open input location" matched
-    // drought.gov's location select at 47.9 - as clear a match as the page
-    // offers - and then planned nothing at all, because no option was named,
-    // and reported "nothing matched". Clicking a select is how a person opens
-    // one to see what is in it.
+    // A dropdown named with no value: click it open, as a person would.
     if (!option) {
       const named = words.some((w) => !verbFamily(w) && !CONTROL_VERB.test(w)
         && wordMatchesText(w, String(control.label || "").toLowerCase()));
       if (named) return { name: "pageClick", args: { selector: control.selector } };
     }
     if (!option) return null;
-    // Picking an option is often only half of it: plenty of dropdowns sit in
-    // a form with a Go button and do nothing on change alone. "Click Alaska"
-    // means land on Alaska's page, not leave the box reading Alaska. submit()
-    // recognises a select that navigates on its own and stands down.
+    // A select may need its form submitted too; submit() stands down when the
+    // select navigates on its own.
     return { name: "pageSelectOption", args: { selector: control.selector, value: option.value || option.text }, thenSubmit: true };
   }
 
-  // A search box needs filling, not clicking - clicking one does nothing
-  // visible, which is exactly how this failed before: the control matched and
-  // the action was useless.
+  // A text box is filled, not clicked.
   if (TEXT_INPUT_KINDS.has(type) || TEXT_INPUT_KINDS.has(kind)) {
     const value = valueToType(instruction, control);
-    // "Open the search box" names no query, so clicking it - which focuses
-    // and opens a collapsed one - is what was actually asked for.
+    // "Open the search box" names no query: click it.
     if (!value) return { name: "pageClick", args: { selector: control.selector } };
     return { name: "pageFill", args: { selector: control.selector, text: value }, thenSubmit: true };
   }
@@ -3565,11 +2927,8 @@ function toolCallFor(control, words, instruction = "") {
   return { name: "pageClick", args: { selector: control.selector } };
 }
 
-// A responsive site ships the same control twice - a desktop copy and a
-// mobile one, both in the DOM - so "Search Text Box" and "Mobile Search Text
-// Box" tie, and treating them as rivals refuses a request that is not
-// actually ambiguous. Normalising away the responsive qualifiers reveals they
-// are the same thing, and either will do.
+// Desktop and mobile copies of one control tie; normalising the responsive
+// qualifiers shows they are the same, and either will do.
 const RESPONSIVE_QUALIFIERS = /\b(mobile|desktop|tablet|small|large|compact|mini|primary|secondary|top|bottom|header|footer|sr[- ]only|screen[- ]reader)\b/gi;
 
 function normalizedLabel(control) {
@@ -3585,78 +2944,47 @@ function sameControlRepeated(candidates) {
   return labels.length === candidates.length && new Set(labels).size === 1;
 }
 
-// Returns one or more tool calls, a short list to disambiguate, or null.
-//
-// One instruction often means several controls: "weekly average temperature"
-// on a station page is a period, a statistic and a variable - three separate
-// widgets. Matching only the single best control would set one of the three
-// and silently ignore the rest, which is worse than failing, because the
-// chart then looks answered while showing the wrong thing.
-//
-// So this assigns controls greedily: take the strongest match, strike the
-// words it accounts for, and keep going while the remaining words still
-// describe something. Each control must earn its place with words no earlier
-// control already claimed.
-// Does this instruction carry text that has to go somewhere? Quoted text
-// always does; otherwise a search cue with something after it. Used to decide
-// whether a control that can hold text should outrank one that cannot.
+// Returns tool calls, a short list to choose from, or null. One instruction
+// often means several controls ("weekly average temperature" is a period, a
+// statistic and a variable): take the strongest match, strike the words it
+// covers, and continue while the rest still describe something.
+// carriesText: does the instruction carry text to put somewhere?
 function carriesText(instruction) {
   const t = String(instruction || "");
   if (/["'“‘][^"'”’]{2,60}["'”’]/.test(t)) return true;
   return /\b(?:search(?:\s+for)?|look\s*up|find|type|enter|query)\b[:\s]+\S{2,}/i.test(t);
 }
 
-// The thing you can actually type into. Both search fallbacks took the first
-// control in document order whose label merely contained the word "search" -
-// which on mywaterway.epa.gov is a button called "Open search drawer". It got
-// a click, the query went nowhere, and the card reported a search. A button
-// is never the box, however it is labelled: a real text field first, and one
-// that also says "search" ahead of one that does not.
+// A real text field, never a button labelled "search"; one that says
+// "search" first.
 function findSearchBox(controls, where = null) {
   // A box that only displays something is not a search box, whatever its label.
   controls = (controls || []).filter((c) => !c.readOnly);
-  // The box the request named, where it named one: "the neighborhood drought
-  // search" is the box asking "How is drought affecting your neighborhood?",
-  // not the site search in the header that ranked first without it.
+  // The box the request named, where it named one.
   const whereWords = where ? meaningfulWords(where).filter((w) => w.length > 3
     && !/^(search|site|page|website|box|field|bar)$/.test(w)) : [];
   const typeOf = (c) => String(c.type || c.kind || "").toLowerCase();
   const textual = (c) => TEXT_INPUT_KINDS.has(typeOf(c)) || typeOf(c) === "textarea";
   const siteWide = !!where && /\b(?:site|website|web\s+site|portal)\b/i.test(where);
 
-  // Federal sites carry the same search twice - once in the header and once
-  // inside the collapsed mobile menu - and taking the first in document
-  // order took the mobile one. usa.gov filled
-  // #search-field-small-mobile-menu, which is not on the screen, and the
-  // page did exactly nothing. A box nobody can see is the last resort, not
-  // the first; and one that can be opened first beats one that cannot be
-  // opened at all.
+  // A visible box before a hidden one (the mobile-menu copy), and one that can
+  // be opened before one that cannot.
   const rank = (c) => {
     let r = 0;
     if (!c.hidden) r += 4;                 // on the screen now
     else if (c.revealedBy) r += 2;         // openable, and the runner opens it
     if (/\bsearch\b/i.test(c.label || "")) r += 1;
     if (typeOf(c) === "search") r += 1;
-    // nps.gov carries two text inputs, one labelled "Search" and one "Search
-    // text", and document order picked the second. A control called exactly
-    // what a person would say it is beats one that qualifies the name.
+    // A box called exactly "Search" beats "Search text".
     if (/^\s*search\s*$/i.test(c.label || "")) r += 1;
-    // A place lookup is not the site's search, when the site's search is what
-    // was asked for. weather.gov keeps its search box inside a menu, so the
-    // ZIP code box - always on screen - outranked it, and "search the site
-    // for heat safety" typed "heat safety" in as a place. Only where the
-    // request says "site": "search for Seattle" on a forecast page may well
-    // mean the place box, and that is left as it was. A box the request
-    // names still wins, by the +5 below.
+    // When the site's search was asked for, a ZIP or location box is not it.
+    // A box the request names still wins.
     if (siteWide && !/\bsearch\b/i.test(c.label || "")
         && /\b(?:zip|city|address|location|forecast)\b/i.test(c.label || "")) r -= 3;
     for (const w of whereWords) if (wordMatchesText(w, String(c.label || "").toLowerCase()) === "exact") r += 5;
     return r;
   };
-  // A box nobody can see is a search box only if it says so, or the request
-  // named it. hydroshare.org's home page has no search at all; its only text
-  // field is the Title of a create-resource form, closed - and "search for
-  // watershed" was typed into that and reported as searched.
+  // A hidden box counts only if it says search or the request named it.
   const plausible = (c) => !c.hidden
     || typeOf(c) === "search"
     || /\b(?:search|find|query|look\s*up|keyword)/i.test(`${c.label || ""} ${c.revealedByLabel || ""}`)
@@ -3666,17 +2994,14 @@ function findSearchBox(controls, where = null) {
   return boxes.slice().sort((a, b) => rank(b) - rank(a))[0];
 }
 
-// Numbers compared as numbers. "huc-8" and "HUC-08" are the same figure
-// written two ways, and comparing the text of them threw away the control
-// the request named - the fix for one wrong answer becoming another.
+// Numbers compared as numbers ("huc-8" is "HUC-08").
 function figuresAgree(asked, have) {
   if (!asked.length || !have.length) return true;
   const n = have.map(Number);
   return asked.map(Number).some((x) => n.includes(x));
 }
 
-// Text to put somewhere and a search box to put it in: typed there, and
-// submitted where the box wants it.
+// Text plus a search box: type it there and submit.
 function searchBoxPlan(controls, allWords, instruction, phrase) {
   const box = carriesText(instruction) && findSearchBox(controls);
   const call = box && toolCallFor(box, allWords, instruction);
@@ -3695,10 +3020,8 @@ function searchBoxPlan(controls, allWords, instruction, phrase) {
 function planGenericTool(instruction, inventory) {
   const controls = (inventory && inventory.controls) || [];
   if (!controls.length) return null;
-  // "Go to reports" is "open reports". The verb was kept as a word to match,
-  // so a control called Reports answered only part of the request, and on a
-  // page whose menu items are plain clickable divs - most apps - nothing was
-  // pressed. "go back" and "go forward" are the browser's, not a control's.
+  // "Go to reports" is "open reports"; "go back" and "go forward" belong to
+  // the browser.
   instruction = String(instruction || "")
     .replace(/^\s*(?:please\s+)?(?:go|navigate|head|jump)\s+(?!back\b|forward\b)(?:over\s+)?to\s+|^\s*(?:please\s+)?(?:take|bring)\s+me\s+to\s+|^\s*(?:please\s+)?visit\s+/i, "open ");
 
@@ -3712,15 +3035,8 @@ function planGenericTool(instruction, inventory) {
   const used = new Set();
   let remaining = [...allWords];
 
-  // A number in the request has to be the number on the control. "click 30
-  // days" on a page offering only 7 days settled for 7 days, scoring on the
-  // word they share - which is the word that matters least - and then said
-  // "nothing on this page matched: 30" beside having done it. A control
-  // carrying no number contradicts nothing; one carrying a different number
-  // is a different control, and no amount of shared wording changes that.
-  //
-  // Here rather than in each caller, because this is the planner behind all
-  // of them: the same mistake had already been fixed twice elsewhere.
+  // A number in the request must be the control's number: "30 days" never
+  // settles for "7 days". A control with no number contradicts nothing.
   const askedFigures = String(instruction).match(/\b\d+\b/g) || [];
   const contradictsFigure = (c) => {
     if (!askedFigures.length) return false;
@@ -3735,20 +3051,12 @@ function planGenericTool(instruction, inventory) {
         score: scoreControl(c, remaining, remaining.join(" "),
           { wantsText, wantsState: STATE_COMMAND.test(instruction), said: remaining.length === allWords.length ? instruction : null }) }))
       .filter((x) => x.score > 0);
-    // Level on score, the rarer word wins: "turn off the MODIS fires" tied
-    // the MODIS row on "modis" with every Fire link on FIRMS on "fires", and
-    // document order put the site's header first - a word half the page
-    // carries says less about which control than one a few carry.
-    // Only a word common across the page counts against a control: between
-    // "flood" on two and "inundation" on three, neither says more.
+    // Level on score, the rarer word wins: a word half the page carries says less
+    // than one few carry.
     const carrying = new Map(remaining.map((w) => { const n = controls.filter((c) => wordMatchesText(w, String(c.label || "").toLowerCase())).length; return [w, n >= 5 ? n : 0]; }));
     const rarity = (c) => Math.min(...wordsCoveredBy(c, remaining).map((w) => carrying.get(w) || 0), Infinity);
     scored.sort((a, b) => b.score - a.score || rarity(a.control) - rarity(b.control));
-    // Several ways to reach one page are one candidate. The same headline
-    // appears six times on nasa.gov - a carousel, a latest-news list, a
-    // featured block - all leading to the same article, and as separate
-    // candidates they tie forever and the page reads as ambiguous when there
-    // is no choice to make. The best-scoring way in is kept.
+    // Several links to one page are one candidate; the best-scoring is kept.
     const byTarget = new Set();
     const ranked = scored.filter((x) => {
       const to = x.control.goesTo;
@@ -3763,36 +3071,19 @@ function planGenericTool(instruction, inventory) {
 
     const best = scored[0];
     const runnerUp = scored[1];
-    // A near-tie only means ambiguity when the two controls are claiming the
-    // SAME words - "Year to date" and "Date range" both answering "date".
-    // Controls covering different words aren't rivals, they're the separate
-    // halves of one instruction ("weekly" + "average" + "temperature"), and
-    // treating those as ambiguous was rejecting exactly the case this whole
-    // multi-control pass exists to handle.
+    // A near-tie is ambiguous only when both controls claim the same words;
+    // controls covering different words are halves of one instruction.
     const sameWords = (a, b) => {
       const x = wordsCoveredBy(a, remaining).slice().sort().join(" ");
       const y = wordsCoveredBy(b, remaining).slice().sort().join(" ");
       return x === y;
     };
     const tied = scored.filter((x) => best.score - x.score < 2 && sameWords(x.control, best.control));
-    // Several copies of one control are not a choice to put to the user.
-    // Nor are several controls called the same thing. nps.gov carries three
-    // labelled exactly "Search" - a link, a button and a text field - and
-    // census.gov, nasa.gov, data.gov and AirNow all do something similar.
-    // "Which one did you mean?" offers a list the person cannot tell apart
-    // either, since the only thing shown is the label they all share. Acting
-    // on the best of them and reporting what moved beats handing back a
-    // question with no way to answer it.
+    // Not a choice to put to the user: several copies of one control, or several
+    // controls with the same label. Act on the best.
     const oneLabel = tied.length > 1 && new Set(
       tied.map((x) => String(x.control.label || "").trim().toLowerCase()).filter(Boolean)).size === 1;
-    // Nor is a card and the paragraph inside it. nasa.gov and census.gov
-    // build article cards where the outer element carries "2 min read" plus
-    // the headline and the paragraph within carries the headline alone -
-    // different labels, so not caught above, and one is inside the other, so
-    // not a choice anybody could make. Pressing either does the same thing.
-    // Nor several ways to reach one page. All six of nasa.gov's copies of a
-    // headline lead to the same article, so which one is pressed cannot
-    // matter to anybody.
+    // Nor a card and the paragraph inside it, nor several ways to one page.
     const sameTarget = tied.length > 1 && !!tied[0].control.goesTo
       && tied.every((x) => x.control.goesTo === tied[0].control.goesTo);
     const nested = tied.length > 1 && tied.every((x) => {
@@ -3802,11 +3093,7 @@ function planGenericTool(instruction, inventory) {
     });
     const duplicates = tied.length > 1
       && (sameControlRepeated(tied.map((x) => x.control)) || oneLabel || nested || sameTarget);
-    // One of them is the request, word for word; the others merely contain
-    // it. "tiem seires" tied "Time Series" against "OCONUS Time Series" and
-    // asked which was meant - but only one of the two is what was typed, and
-    // the other is that plus a qualifier nobody used. A whole-label match
-    // beats a label that happens to hold it.
+    // A label that is the request word for word beats one that merely contains it.
     const askedFlat = String(instruction || "").toLowerCase()
       .replace(/^\s*(?:please\s+)?(?:click|press|tap|select|choose|pick|set|toggle|enable|disable|check|tick|open|show|hide)\s+/i, "")
       .replace(/[^a-z0-9]+/g, " ").trim();
@@ -3815,9 +3102,7 @@ function planGenericTool(instruction, inventory) {
       return !!l && (l === askedFlat || closeName(askedFlat, l));
     };
     const whole = tied.filter((x) => isWholeRequest(x.control));
-    // Or one of them is on screen and the rest are tucked away: FIMS has
-    // "Cedar Rapids (D)" in the open layer panel and "Cedar Rapids" in a
-    // closed one, and the one in view is the one meant.
+    // Or the one on screen, when the rest are tucked away.
     const shown = tied.filter((x) => !x.control.hidden);
     const pick = tied.length > 1 && (whole.length === 1 ? whole[0] : shown.length === 1 ? shown[0] : null);
     if (pick) {
@@ -3835,18 +3120,12 @@ function planGenericTool(instruction, inventory) {
       && bestNow.score - runnerUpNow.score < 2 && sameWords(bestNow.control, runnerUpNow.control);
     if (rivals) {
       if (!calls.length) {
-        // "look up 8443970" tied three unrelated links on a real site, and
-        // asking which was meant is the wrong answer when the instruction
-        // plainly says to search and the page has somewhere to type.
-        // Only when there is something to type. The word "search" alone is not
-        // a query: "click Search" means press the button of that name, and
-        // routing it to the box filled nothing into nothing and reported a
-        // search on five of seventeen sites tested.
+        // A tie on an instruction that says to search, with a box to type in, is a
+        // search. The word "search" alone is not a query: "click Search" presses it.
         const typed = searchBoxPlan(controls, allWords, instruction, phrase);
         if (typed) return typed;
         return {
-          // Each candidate carries the call it would make, so picking one is
-          // a click rather than a retyped instruction.
+          // Each candidate carries the call it would make.
           ambiguous: scored
             .filter((x) => sameWords(x.control, best.control))
             .slice(0, 5)
@@ -3863,31 +3142,18 @@ function planGenericTool(instruction, inventory) {
 
     const call = toolCallFor(best.control, remaining, instruction);
     if (!call) break;
-    // Typing a query and never submitting it leaves the page unchanged while
-    // the input's value change makes it look like the action worked.
+    // A typed query is submitted, or the page does not change.
     const follow = call.thenSubmit ? { name: "pageSubmit", args: { selector: call.args.selector } } : null;
     delete call.thenSubmit;
 
     const covered = wordsCoveredBy(best.control, remaining);
     if (!covered.length) break;
 
-    // One instruction should not toggle two of the same thing. "Click flood
-    // depth gauge" matched Flood Inundation Mapping on "flood" and Snow
-    // Depth on "depth", covered every word between them, and switched on two
-    // unrelated layers. The legitimate multi-control case is different in
-    // kind as well as in count - "weekly average temperature" sets a period,
-    // a statistic and a variable, three different sorts of control - so a
-    // second control of a kind already used is a sign the instruction named
-    // one thing and it has been read as two.
-    // Which kind repeats is the whole distinction. Setting three dropdowns
-    // is one configuration - "weekly average temperature" picks a period, a
-    // statistic and a variable, and each match is on an option inside its
-    // own select. Ticking two checkboxes, or following two links, is two
-    // separate actions, and one instruction rarely means two.
+    // One instruction should not toggle two controls of the same kind: a second
+    // checkbox, radio, link or button means one thing was read as two. Several
+    // dropdowns are one configuration and are allowed.
     const ONE_AT_A_TIME = new Set(["checkbox", "radio", "a", "link", "button"]);
-    // The kind of an <input type=checkbox> is "input"; what distinguishes it
-    // is the type. Checking only kind meant every checkbox looked like every
-    // other input and the rule never fired on the case it was written for.
+    // A checkbox's kind is "input"; its type distinguishes it.
     const kindOf = (c) => String(c.type || c.kind || "").toLowerCase();
     const kind = kindOf(best.control);
     const sameKindAlready = matched.some((m) => m.kindKey === kind);
@@ -3897,10 +3163,7 @@ function planGenericTool(instruction, inventory) {
     calls.push(call);
     matched.push({ label: best.control.label, selector: best.control.selector, covered,
       kind: best.control.kind, kindKey: kindOf(best.control),
-      // Named by one of its own options rather than by its label. A dropdown
-      // is often labelled only by what it contains: water.noaa.gov's basemap
-      // select reads "Topographic Satellite Dark Light" and the word
-      // "basemap" appears nowhere on it.
+      // Named by one of its options rather than its label.
       viaOption: !!(best.control.options || best.control.childOptions)
         && /^page(SelectOption|Click)$/.test(call.name),
       optionWords: call.name === "pageSelectOption"
@@ -3911,34 +3174,17 @@ function planGenericTool(instruction, inventory) {
     }
     used.add(best.control.selector);
     remaining = remaining.filter((w) => !covered.includes(w));
-    // What kind of thing, or where, after a name said whole: "zoom in on the
-    // map" is Zoom in, not Zoom in and then a map.
-    // Or after the one word that said which: "show hourly data" is 1 hr.
+    // Kind or place words after a name said whole ("zoom in on the map"), or
+    // after the word that chose it ("show hourly data"), are accounted for.
     if (calls.length === 1 && remaining.every((w) => KIND_WORDS.has(w))
       && (saidWordForWord(best.control.label, instruction) || covered.some((w) => !KIND_WORDS.has(w)))) remaining = [];
   }
 
-  // "look up 13206000" names no control - a site number shares no words with
-  // "Search station" - but the intent is plain. When the instruction asks to
-  // search and the page has somewhere to type, that is the control meant,
-  // even though scoring found nothing.
+  // "look up 13206000" names no control but plainly asks to search.
   if (!calls.length) return searchBoxPlan(controls, allWords, instruction, phrase);
-  // A plan that leaves the distinguishing word behind is not a plan.
-  // "Click snow depth" matched a nav link called National Snow Analysis on
-  // the word "snow", reported "nothing on this page matched: depth", and
-  // clicked it anyway - so the one word that said which thing was meant was
-  // printed as a caveat and then ignored.
-  //
-  // If a word that is neither a verb nor filler goes unaccounted for, the
-  // control named is not on this page, and saying so beats pressing the
-  // nearest thing that shares a word with it.
-  //
-  // Except for words that were typed. `search station "Big Sandy River"`
-  // covers "station" and leaves big/sandy/river over, which outnumber it and
-  // sank the whole plan - yet those three words are the query, sitting in the
-  // pageFill this very plan is about to run. A word that went into the box is
-  // accounted for; counting it as missed rejects exactly the searches that
-  // name their target, while "search for Boise" survived only by being short.
+  // A plan that leaves the distinguishing word behind is not a plan: "click snow
+  // depth" must not press "National Snow Analysis". Words typed into a box by
+  // this plan count as accounted for.
   const typed = new Set(calls.flatMap((c) => c.name === "pageFill"
     ? meaningfulWords(String((c.args && c.args.text) || "")) : []));
   const missedSubject = remaining.filter((w) =>
@@ -3946,40 +3192,27 @@ function planGenericTool(instruction, inventory) {
     && !looksLikeMisspelledVerb(w));
   const coveredSubject = matched.reduce((n, m) => n + (m.covered || [])
     .filter((w) => !verbFamily(w) && !CONTROL_VERB.test(w)).length, 0);
-  // One spare word where an option was named exactly. "Set the basemap to
-  // satellite" covers "satellite" against that option and leaves "basemap"
-  // over - one against one, which the rule below rejects - yet naming an
-  // option word for word is far better evidence than sharing a word with a
-  // label. "Click snow depth" stays rejected: "snow" matched a nav link's
-  // label, not an option, so it gets no allowance.
+  // One spare word is allowed where an option was named exactly ("set the
+  // basemap to satellite").
   const namedAnOption = matched.some((m) => m.viaOption);
   if (missedSubject.length
       && missedSubject.length >= coveredSubject + (namedAnOption ? 1 : 0)) return null;
-  // A long name chosen from a list on some of its words: "turn on red flag
-  // warnings" picked an incident with "Red Flag" in it from InciWeb's list of
-  // 286 and left for its page, while the Red Flag Warnings box sat behind the
-  // map's settings. A short option keeps its spare word ("set the basemap to
-  // satellite"); a long one is taken only with nothing of the request over.
+  // A long option chosen on some of its words is taken only with nothing of the
+  // request left over.
   if (missedSubject.length && matched.some((m) => m.optionWords >= 3)) return null;
 
   return { calls, matched, unmatchedWords: remaining, phrase };
 }
 
-// Controls that scored something but not enough to act on. A failure that
-// names the three closest things on the page is far more useful than one
-// that lists the first twelve in DOM order - it tells you whether your
-// wording was close, or whether the control simply isn't there.
+// Controls that scored something but not enough, to name in a failure.
 function nearMissControls(instruction, inventory, limit = 8) {
   const controls = (inventory && inventory.controls) || [];
   const words = meaningfulWords(instruction);
   if (!words.length || !controls.length) return [];
   const phrase = words.join(" ");
 
-  // Scored first, then anything merely sharing a word. A failure that lists
-  // what is actually on the page is the difference between "it doesn't work"
-  // and knowing why: on a page reporting 71 controls, six were shown and all
-  // six came from the alert banner, so nobody could tell whether the control
-  // being asked for existed at all.
+  // Scored first, then anything sharing a word, so a failure shows whether the
+  // control exists.
   const scored = controls
     .map((c) => ({ control: c, score: scoreControl(c, words, phrase) }))
     .filter((x) => x.score > 0)
@@ -3999,9 +3232,8 @@ function nearMissControls(instruction, inventory, limit = 8) {
     }));
 }
 
-// Everything this extension could do on the page currently open. Built from
-// the same tables the planners use, so it can't drift out of step with what
-// is actually wired up.
+// Everything the extension can do on the open page, from the planners' own
+// tables.
 function capabilitiesFor(routeGlobal) {
   return {
     dataQuestions: DATA_TOOLS.map((t) => t.name),
@@ -4010,16 +3242,8 @@ function capabilitiesFor(routeGlobal) {
   };
 }
 
-// Assembles the "I couldn't do that" answer once every path has genuinely
-// been tried: data tools, the named-manifest keyword path, and a full scan of
-// the page's own controls. It reports what was understood, what was searched,
-// and what is available - so the reply is a diagnosis rather than a shrug.
-// What this page says next to a label the question names. The data paths
-// ahead of this only know measurements the vocabulary lists - stage,
-// discharge, temperature - so "what is the datum" and "what is the drainage
-// area" found nothing, on a page printing both in plain sight. A page's own
-// labels are the last and most literal place to look, and the one nobody
-// had looked in.
+// answerFromPageLabels: what the page prints next to a label the question
+// names ("what is the datum"), for things the vocabulary does not list.
 function answerFromPageLabels(instruction, pageData) {
   if (!pageData) return null;
   const words = meaningfulWords(instruction)
@@ -4068,9 +3292,8 @@ function explainFailure(instruction, route, inv, { modelOff }) {
   if (!parameter && (state || city)) missing.push("no measurement named (discharge, gage height, water temperature, ...)");
   if (!parameter && !state && !city) missing.push("nothing recognizable as a place or a measurement");
 
-  // A page that couldn't be read at all is a different problem from a page
-  // that was read and didn't contain it - saying so avoids sending someone
-  // hunting for better wording when the real issue is access.
+  // A page that could not be read is a different failure from one that was
+  // read and lacked the answer.
   const pageReadable = !!(inv && inv.ok);
   const controls = pageReadable ? (inv.result.controls || []) : [];
   const near = pageReadable ? nearMissControls(instruction, inv.result) : [];
@@ -4089,10 +3312,7 @@ function explainFailure(instruction, route, inv, { modelOff }) {
     `data questions (${caps.dataQuestions.length} available)`,
     route.global !== "GENERIC" ? `${route.global} page tools (${caps.pageTools.length})` : null,
     pageReadable ? `${controls.length} controls on this page`
-      // Why, not just that. "Could not read this page's controls" sent people
-      // rewording a question when the real answer was a timeout or a missing
-      // permission - and on a page whose controls had been read moments
-      // earlier it read as nonsense.
+      // Says why the controls could not be read.
       : `could not read this page's controls${inv && inv.error ? ` - ${String(inv.error).slice(0, 70)}` : ""}`,
   ].filter(Boolean);
 
@@ -4126,23 +3346,11 @@ function explainFailure(instruction, route, inv, { modelOff }) {
 }
 
 /* ---------------------------------------------------------------------------
- * Answering from the page you are looking at.
- *
- * A data tool calls the agency directly, which is what makes it work from any
- * page - but it is the wrong instinct when the page already shows the answer.
- * Asked for a maximum on a forecast page, fetching a separate figure from NWS
- * and reporting that is both surprising and, because a station observation is
- * not a grid-square forecast, a different number from the one on screen.
- *
- * So data questions look at the page first and fall back to the agency. The
- * page is only trusted when it is plausibly about the same place: a question
- * naming somewhere the page never mentions is not answerable from it, and
- * silently reading Milwaukee's numbers for a question about Chicago would be
- * far worse than fetching.
+ * Answering from the page in front of you. Data questions look at the page
+ * first and fall back to the agency, but only when the page is plausibly about
+ * the place asked about.
  */
-// A unit can stand in for the noun: pages write "High: 83 °F", never "High
-// temperature: 83". Requiring the word "temperature" made every forecast page
-// look as though it showed none.
+// A unit can stand in for the noun ("High: 83 °F").
 const PAGE_VALUE_TERMS = {
   high: { terms: ["high", "max", "maximum", "hottest", "warmest"] },
   low: { terms: ["low", "min", "minimum", "coldest", "coolest"] },
@@ -4151,11 +3359,8 @@ const PAGE_VALUE_TERMS = {
   dewpoint: { terms: ["dew point", "dewpoint", "dew"] },
   wind: { terms: ["wind", "gust"], unit: /\bmph\b|\bkts?\b|\bkm\/h\b/i },
   pressure: { terms: ["pressure", "barometric", "inhg"] },
-  // Two quantities share the word "precipitation": how much has fallen, and
-  // how likely it is to fall. A forecast page prints both, inches beside a
-  // percentage, so a question about one must not be answered with the other.
-  // The chance terms double as row matchers - "Chance of precipitation" is
-  // both how it is asked and how weather.gov labels it.
+  // Rainfall and chance of rain both say "precipitation"; one must not answer
+  // the other.
   precipChance: {
     terms: ["chance of precip", "chance of rain", "chance of showers", "chance of storms",
       "chance of snow", "probability of precip", "precipitation probability",
@@ -4188,9 +3393,8 @@ function pageValueCandidates(pageData) {
   return rows;
 }
 
-// Does the page look like it is about the place that was asked about? Title
-// and headings only - a forecast page mentions dozens of place names in its
-// navigation, and matching those would make every page look relevant.
+// Whether the page is about the place: title and headings only, since
+// navigation mentions dozens of places.
 function pageIsAbout(pageData, place) {
   if (!place) return true; // no place named: the page is the obvious subject
   const hay = [pageData.title || "", ...(pageData.headings || [])].join(" ").toLowerCase();
@@ -4198,17 +3402,8 @@ function pageIsAbout(pageData, place) {
 }
 
 /* ---------------------------------------------------------------------------
- * Arithmetic over what the page shows.
- *
- * "Average temperature this week" answered with Thursday's max: the row was
- * found, one cell was picked, and the words "average" and "this week" were
- * discarded without trace. A table of seven days holds the answer, but only
- * if something adds them up.
- *
- * These are deliberately plain functions over numbers already extracted from
- * the page - a table row, a chart series, a map's features. Nothing here
- * fetches, and nothing guesses at a number's meaning: the caller has already
- * decided which row is the subject.
+ * Arithmetic over numbers already read off the page (a table row, a chart
+ * series, map features). Nothing here fetches or guesses what a number means.
  */
 const STATS = {
   mean: (v) => v.reduce((a, b) => a + b, 0) / v.length,
@@ -4224,18 +3419,14 @@ const STATS = {
   },
 };
 
-// A cell is "64", "64 °F", "1,240 cfs", "-3.5", "15%". A cell that is only a
-// label, a date or a dash carries no number and must not read as zero.
-// Longest first: "acre-ft" must not read as "ft", which turned 26.8 million
-// acre-feet into 26.8 million feet.
+// A cell's number; a label, date or dash is not zero. Units longest first
+// ("acre-ft" is not "ft").
 const UNIT_RE = /(acre-?ft|°\s?[CF]|%|\b(?:ft|cfs|in|mph|kts?|cms)\b)/i;
 function cellNumber(cell) {
   const t = String(cell == null ? "" : cell).trim();
   if (!t || /^[-–—.\s]*$/.test(t)) return null;
-  // A chart tooltip reads "Sep 14: 56 °F", and taking the first number in it
-  // gives 14 - the date. A series of those averages to a confident number
-  // with nothing to do with the chart. So a number wearing a unit wins, then
-  // the number after the last colon, and only then the first one.
+  // A number with a unit wins, then the number after the last colon, then the
+  // first ("Sep 14: 56 °F" is 56).
   const withUnit = t.match(new RegExp(`(-?\\d[\\d,]*\\.?\\d*)\\s*${UNIT_RE.source}`, "i"));
   const afterColon = t.includes(":") ? t.slice(t.lastIndexOf(":") + 1).match(/-?\d[\d,]*\.?\d*/) : null;
   const m = withUnit ? [withUnit[1]] : afterColon || t.match(/-?\d[\d,]*\.?\d*/);
@@ -4249,15 +3440,9 @@ function cellUnit(cell) {
   return m ? m[1].replace(/\s+/g, "") : "";
 }
 
-// Which calculation the question asks for, if any.
-//
-// "Average" and "total" ask for one on their own. "Max" and "min" do not:
-// "max temp" names the row called "Max Temp", and treating that as a
-// calculation would answer a different question than the one asked. They
-// count only alongside a span - "max temp this week" - where a single cell
-// cannot be what was meant.
-// The words that name the calculation rather than the thing calculated.
-// What people say for values a schema spells its own way.
+// Which calculation is asked for. "Average" and "total" alone; "max" and
+// "min" only with a span ("max temp" alone names a row).
+// ENUM_SYNONYMS: people's words for the schema's values.
 const ENUM_SYNONYMS = {
   mean: ["average", "avg"],
   sum: ["total", "combined", "altogether"],
@@ -4276,10 +3461,7 @@ const SPAN_CUE = /\b(this|next|the)\s+(week|month)\b|\bover the (week|month|peri
 function aggregateWanted(text) {
   const t = (text || "").toLowerCase();
   const span = SPAN_CUE.test(t);
-  // "Mean" the noun only. "Explain what the D0 through D4 categories mean"
-  // was taken for a request to average them, and came back as "nothing on
-  // this page gave ... as numbers to calculate over" - for a page that
-  // explains every one of the five categories in words.
+  // "mean" the noun only ("what the categories mean" is not an average).
   const meanNoun = /\b(?:the|a|its|their)\s+mean\b|\bmean\s+(?:value|level|height|flow|discharge|temp|temperature|reading|stage|depth|of)\b/;
   if (/\b(average|avg)\b/.test(t) || meanNoun.test(t)) return { fn: "mean", word: "average" };
   if (/\b(total|sum|combined|altogether)\b/.test(t)) return { fn: "sum", word: "total" };
@@ -4292,14 +3474,10 @@ function aggregateWanted(text) {
   return null;
 }
 
-// Rounded the way the inputs were written: whole degrees stay whole, a stage
-// in hundredths keeps them. An average of integers is the one case that
-// earns a decimal it was not given, because that is what an average is.
+// Rounded as the inputs were written; an average of integers gets a decimal.
 function formatStat(fn, value, samples) {
   if (fn === "count") return String(value);
-  // Grouped the way the page wrote them. The rows read 26,803,406 and the
-  // answer read 27485497.1 - the same quantity in two notations, one of them
-  // unreadable at that size.
+  // Thousands grouped as the page grouped them.
   const grouped = samples.some((x) => /\d,\d{3}/.test(String(x)));
   const decimals = Math.max(...samples.map((s) => {
     const m = String(s).match(/\.(\d+)/);
@@ -4315,20 +3493,10 @@ function computeOver(fn, values) {
   return { value: STATS[fn](nums), used: nums.length, numbers: nums };
 }
 
-// Aggregating a table needs both of its orientations. A forecast grid puts
-// the measurement down the side and days across the top; a gauge listing puts
-// the measurement in a column header and one site per row. Either way the
-// series is there, read along a different axis.
-// Stage is measured from each gauge's own datum, so a column of it spanning
-// several sites is arithmetic on incompatible references - 0.46 ft and 2004 ft
-// are both correct readings of different rivers. The API path already refuses
-// this; calculating it off a page reaches the same wrong number by a
-// different route. Along a row is fine: that is one site over time.
-// "Today", "Yesterday", "2 days ago", "1 week ago" down the side means each
-// row is the same measurement at a different moment. Averaging or taking an
-// extreme over that is meaningful; adding them together is not - it produced
-// a statewide reservoir "total" of 219,891,203 acre-ft by summing eight
-// snapshots of the same 26.8 million.
+// Tables come in both orientations; either way the series is there.
+// Gage height across sites does not aggregate (each has its own datum); along
+// a row it is one site over time. Rows labelled by time are snapshots of one
+// measurement: average or extreme, never sum.
 const TIME_LABEL = /^(today|yesterday|tomorrow|now|current)\b|\b\d+\s*(day|week|month|year)s?\s*ago\b|^(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2}(,\s*\d{4})?$|^(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*\b/i;
 function looksLikeTimeSeries(labels) {
   const named = labels.filter((l) => String(l).trim());
@@ -4343,9 +3511,7 @@ function datumBlocked(subject, orientation) {
 }
 
 function aggregateOnPage(pageData, { wants, place, agg, match }) {
-  // Either a known concept ("temperature") or, when the caller names
-  // something this vocabulary has never heard of, a plain word match against
-  // the page's own labels.
+  // A known concept, or a plain word match against the page's own labels.
   const hits = match || ((label) => wants.every((c) => conceptMatches(c, label)));
   if (!agg || (!match && !wants.length)) return null;
   if (!tableIsAbout(pageData, place)) return null;
@@ -4401,9 +3567,7 @@ function aggregateOnPage(pageData, { wants, place, agg, match }) {
   return null;
 }
 
-// The same arithmetic over a series that was never in the DOM - a chart read
-// by hover, or a map's features. Both hand back objects with a numeric field
-// rather than table cells, so the values are pulled out first.
+// The same arithmetic over a chart series or map features.
 function aggregateOverSeries(points, agg, subject) {
   if (!agg || !Array.isArray(points) || points.length < 2) return null;
   const cells = points.map((p) => (p && typeof p === "object" ? (p.value != null ? p.value : p.text) : p));
@@ -4419,8 +3583,7 @@ function aggregateOverSeries(points, agg, subject) {
   };
 }
 
-// One card for any of them, so a number that was calculated never looks like
-// a number that was read.
+// One card for all, so a calculated number never looks read.
 function computedDisplay(result, pageTitle) {
   if (result.refused) {
     return {
@@ -4446,31 +3609,19 @@ function computedDisplay(result, pageTitle) {
 const STAT_WORDS = { mean: "average", sum: "total", max: "highest", min: "lowest",
   median: "median", count: "count", range: "spread" };
 
-// pageCompute: arithmetic over whichever of the page's surfaces actually
-// holds the numbers. A table is tried first because its labels are readable
-// and its values exact. A chart is next, and is a reading of a picture - the
-// series is sampled by hover, so it is approximate and says so. A map's
-// features are last, since their numbers live in whatever the site chose to
-// call its properties.
+// pageCompute: a table first (exact), then the page's captured data, then a
+// chart (sampled by hover, approximate), then map features.
 async function pageComputeRun({ fn, of, source = "auto" }) {
   if (!STATS[fn]) throw new Error(`no such calculation: ${fn}`);
   const agg = { fn, word: STAT_WORDS[fn] || fn };
-  // "This week" says when, and a place says where; neither names the thing
-  // being measured. Carrying them into the subject made the failure read
-  // "nothing gave temperature week fremont as numbers", which describes a
-  // phrase nobody was looking for.
-  // argsForTool hands over already-tokenised words, so "this week" arrives
-  // as a bare "week" that SPAN_CUE cannot see. Strip the span words
-  // themselves, and the place, since neither names the thing measured.
+  // Span and place words are not the subject being measured.
   const SPAN_WORD = /^(this|next|last|past|week|month|year|today|tonight|tomorrow|day|days|weekly|monthly)$/i;
   const subject = String(of || "").split(/\s+/)
     .filter((w) => w && !SPAN_WORD.test(w)).join(" ").trim();
   const wants = pageValueWants(subject);
   const word = subject.toLowerCase();
-  // An unknown subject still has to find its row; the page's own wording is
-  // the only guide left.
-  // Per word, and fuzzily: the phrase as typed rarely appears verbatim in a
-  // column header, and "resevoir" should still find Reservoir Storage.
+  // An unknown subject finds its row by the page's own words, per word and
+  // fuzzily ("resevoir").
   const subjectWords = meaningfulWords(word).filter((w) => !AGGREGATE_WORDS.has(w));
   const match = wants.length ? null
     : (label) => subjectWords.length > 0 && subjectWords.every((w) => wordMatchesText(w, label));
@@ -4485,11 +3636,7 @@ async function pageComputeRun({ fn, of, source = "auto" }) {
     tried.push("table");
   }
 
-  // The page's own downloads come before its pictures. A chart is a drawing
-  // of a series the site already fetched; the fetch is exact and the drawing
-  // is sampled, so reading the request beats hovering over the canvas every
-  // time - and on a page whose numbers live only in a chart, it is the
-  // difference between an answer and "nothing gave that as numbers".
+  // The page's downloaded data before its chart: exact rather than sampled.
   if (source === "auto" || source === "feed" || source === "chart") {
     const feeds = await invokeOnActiveTab("capturedSeries", [{}]).catch(() => ({ ok: false }));
     const series = (feeds.ok && feeds.result && feeds.result.series) || [];
@@ -4508,10 +3655,8 @@ async function pageComputeRun({ fn, of, source = "auto" }) {
         return { ...r, source: "page data", display: d };
       }
     }
-    // Which failure it was, not just that there was one. "Nothing gave that
-    // as numbers" is true whether the page downloaded nothing, downloaded
-    // something with no matching field, or was never reloaded after the
-    // site was enabled - and only the last is the person's to fix.
+    // Says which failure it was; only "reload the page after enabling" is the
+    // person's to fix.
     if (!series.length) {
       const installed = feeds.ok && feeds.result && feeds.result.installed;
       tried.push(installed
@@ -4540,8 +3685,7 @@ async function pageComputeRun({ fn, of, source = "auto" }) {
     const mf = await invokeOnActiveTab("mapFeatures", [{}]).catch(() => ({ ok: false }));
     const feats = mf.ok && mf.result && (mf.result.features || mf.result.markers);
     if (feats && feats.length) {
-      // The numbers are in properties the site named itself, so the subject
-      // is matched against those keys rather than assumed.
+      // Map features: the subject is matched against the site's own property names.
       const pts = feats.map((f) => {
         const props = (f && f.properties) || {};
         const key = Object.keys(props).find((k) => word && k.toLowerCase().includes(word));
@@ -4557,35 +3701,17 @@ async function pageComputeRun({ fn, of, source = "auto" }) {
   throw new Error(`nothing on this page gave ${subject || "that"} as numbers to calculate over (tried ${tried.join(", ") || source})`);
 }
 
-// A heading that ends in a state - "Boulder Creek at Boulder, CO", "2 Miles
-// S Hermantown MN" - is the page declaring what it is about. A heading like
-// "IDSS Forecast Points" declares nothing.
+// A heading ending in a state ("Boulder, CO") says what the page is about.
 function locationHeadings(pageData) {
   return (pageData.headings || []).filter((h) => {
-    // Case-sensitive, because half the state codes are also ordinary words:
-    // "Sign in" ends in Indiana, "Contact me" in Maine, "Zoom in" again in
-    // Indiana. Matching those made a login heading the page's subject and
-    // shut off page reading entirely. A state written as a state is
-    // capitalised - "Boulder, CO", "Hermantown MN" - and a sentence ending
-    // in a lowercase word is a sentence.
+    // Case-sensitive: "Sign in" does not end in Indiana.
     const m = String(h).match(/,\s*([A-Z]{2})\b/) || String(h).match(/\b([A-Z]{2})\s*$/);
     return m && Object.prototype.hasOwnProperty.call(STATE_BBOX, m[1].toLowerCase());
   });
 }
 
-// Whether a table on this page can be read as being about the place asked
-// for. Title and headings are a strong claim and settle it.
-//
-// Body prose is weaker but necessary: weather.gov's point forecast names its
-// point in a bare paragraph, and an IDSS page names the point you clicked
-// with nothing but "IDSS Forecast Points" in its headings. Left unqualified,
-// though, prose let any name printed anywhere claim the table - a page
-// listing Denver, Pueblo and Fort Collins answered for all three from the one
-// table it was showing, each answer looking deliberate.
-//
-// The line between the two: if any heading names a location, that heading is
-// the subject and prose cannot overrule it. Only when no heading names one
-// does prose get to decide.
+// Whether a table is about the place asked for. Title and headings settle it;
+// body prose decides only when no heading names a location.
 function tableIsAbout(pageData, place) {
   if (!place) return true;
   if (pageIsAbout(pageData, place)) return true;
@@ -4594,34 +3720,16 @@ function tableIsAbout(pageData, place) {
   return place.toLowerCase().split(/\s+/).every((w) => w.length < 3 || text.includes(w));
 }
 
-// A place can be one row of a table rather than the subject of the page - a
-// regional forecast lists dozens of towns, and the answer for the one asked
-// about is in its row. Title-and-headings matching never sees that, so the
-// tables are searched by row first, and the column whose header matches the
-// question decides which cell to read.
-// Forecast tables come in both orientations, and assuming one silently
-// answers from the wrong cell.
-//
-//   A. rows are places, columns are measurements
-//        Location   | High  | Low
-//        Hermantown | 71 °F | 46 °F
-//
-//   B. rows are measurements, columns are days - the page itself being about
-//      one place, stated in its text rather than in the table
-//        Weekly Summary | Mon Sep 14 | Tue Sep 15
-//        Max Temp, °F   |     56     |     64
-//
-// B was being missed entirely, so a page showing exactly the number asked for
-// fell through to the agency and answered from the state centre instead.
+// A place can be one row of a table. Tables come in two orientations:
+//   A. rows are places, columns are measurements (Location | High | Low)
+//   B. rows are measurements, columns are days, the page itself being about
+//      one place (Max Temp, °F | 56 | 64)
 function findInTables(pageData, { wants, place, day }) {
   const inB = findMeasurementRows(pageData, { wants, place, day });
   if (inB) return inB;
   if (!place) return null;
-  // "Smith River" appears in a gauge table as "SMITH R NR CRESCENT CITY".
-  // A literal includes() never matches it, which is the same abbreviation
-  // the USGS name search already had to handle - agencies shorten the
-  // generic word and nothing else. So the distinctive words must all be
-  // there, and a trailing river/creek/lake may be a single letter.
+  // Agencies abbreviate the generic word ("SMITH R NR CRESCENT CITY"): the
+  // distinctive words must all be there, and a trailing generic may be shortened.
   const parts = place.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
   const distinctive = parts.filter((w) => !WATERBODY_GENERICS.has(w) && w.length > 1);
   const generic = parts.find((w) => WATERBODY_GENERICS.has(w) && w.length > 2);
@@ -4630,8 +3738,7 @@ function findInTables(pageData, { wants, place, day }) {
     if (!distinctive.length) return text.includes(place.toLowerCase());
     if (!distinctive.every((w) => new RegExp(`\\b${w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`).test(text))) return false;
     if (!generic) return true;
-    // river | riv | r, immediately after the name. Not "any word starting
-    // with r": that let SMITH RD stand in for Smith River.
+    // river, riv or r right after the name, so SMITH RD is not Smith River.
     return new RegExp(`\\b(?:${generic}|${generic.slice(0, 3)}|${generic[0]})\\b`).test(text);
   };
   for (const table of pageData.tables || []) {
@@ -4644,8 +3751,7 @@ function findInTables(pageData, { wants, place, day }) {
         if (i === rowIndex) continue;
         const cell = String(row[i] || "");
         if (!/\d/.test(cell)) continue;
-        // Prefer the column header as the label; fall back to the cell, which
-        // often carries its own ("High 67").
+        // The column header as the label, else the cell ("High 67").
         const header = String(columns[i] || "").toLowerCase();
         const context = `${header} ${cell}`.toLowerCase();
         if (wants.every((concept) => conceptMatches(concept, context))) {
@@ -4658,9 +3764,7 @@ function findInTables(pageData, { wants, place, day }) {
   return null;
 }
 
-// Orientation B: the row label names the measurement and the columns are
-// days. The page is about one place, so that has to be confirmed from its
-// text - the table itself never mentions it.
+// Orientation B: the page's text must confirm the place.
 function findMeasurementRows(pageData, { wants, place, day }) {
   if (!wants.length) return null;
   if (!tableIsAbout(pageData, place)) return null;
@@ -4671,37 +3775,26 @@ function findMeasurementRows(pageData, { wants, place, day }) {
       const label = String(row[0] || "").toLowerCase();
       if (!label || !wants.every((concept) => conceptMatches(concept, label))) continue;
 
-      // Which column. A named day matches a header by its first three
-      // letters ("tuesday" -> "Tue Sep 15"); with no day, the first cell
-      // carrying a number is the nearest one.
+      // A named day matches a header by its first three letters; otherwise today.
       let index = -1;
       if (day) {
         const abbr = day.slice(0, 3);
         index = columns.findIndex((c) => String(c).toLowerCase().includes(abbr));
       }
-      // No day named: today, not simply the first column - these tables often
-      // begin with yesterday, so "first numeric cell" quietly answers about
-      // the wrong day.
+      // No day named: today, not the first column (often yesterday).
       if (index === -1) {
-        // The page's own word for it beats the reader's clock. A forecast
-        // table that labels a column "Today" is stating which day it means;
-        // deriving it from new Date() instead made the answer depend on where
-        // the reader is sitting - the same table read 79 in Los Angeles and 88
-        // in Kiritimati, both confidently, because their "today" differ.
+        // A column labelled "Today" beats the reader's clock.
         index = columns.findIndex((c) => /\btoday\b|\bthis afternoon\b|\btonight\b/i.test(String(c)));
       }
       if (index === -1) {
-        // No such label: fall back to the reader's clock, which is right for
-        // a reader in the same timezone as the place and defensible anywhere,
-        // because the column it picks is always named in the answer.
+        // Else the reader's clock; the column used is always named in the answer.
         const today = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"][new Date().getDay()];
         index = columns.findIndex((c) => String(c).toLowerCase().includes(today));
       }
       if (index === -1) index = row.findIndex((cell, i) => i > 0 && /\d/.test(String(cell)));
       if (index === -1 || !row[index]) continue;
 
-      // "MonSep 14" when a <br> separates the day from the date; readable
-      // again with a space, and honest about an unnamed column.
+      // "MonSep 14" from a <br>, made readable.
       const column = String(columns[index] || "").replace(/([a-z])([A-Z])/g, "$1 $2").trim() || "this column";
       return [{
         label: `${row[0]} · ${column}: ${row[index]}`,
@@ -4713,27 +3806,16 @@ function findMeasurementRows(pageData, { wants, place, day }) {
   return null;
 }
 
-// When the vocabulary has never met the word.
-//
-// "How full is lake conroe" found nothing: PAGE_VALUE_TERMS knows
-// temperature and discharge and gage height, and does not know "full". The
-// answer was a column away - Percent Full, row Conroe, 71 - and the question
-// instead went hunting for something to click.
-//
-// A page names its own columns. Matching the question's words against those
-// headers needs no vocabulary at all, which is the whole point: a site this
-// has never seen uses words nobody has added to a list yet.
+// When the vocabulary has never met the word ("how full is lake conroe"):
+// match the question's words against the table's own headers.
 function findByOwnWords(pageData, instruction, place) {
   const words = meaningfulWords(instruction)
     .filter((w) => w.length > 2 && !PLACE_FILLER.has(w));
   if (words.length < 2) return null;
   const placeWords = String(place || "").toLowerCase().split(/\s+/).filter(Boolean);
 
-  // Deliberately not built from the extracted place, which is unreliable on
-  // a sentence this vocabulary does not understand - "how full is lake
-  // conroe" yields "full lake", swallowing the very word that names the
-  // column. Instead: one word finds the column, a different one finds the
-  // row. Whichever words those turn out to be.
+  // One word finds the column, a different one the row; the extracted place is
+  // not used, since it is unreliable on such sentences.
   for (const table of pageData.tables || []) {
     const columns = table.columns || [];
     for (let col = 1; col < columns.length; col++) {
@@ -4744,8 +3826,7 @@ function findByOwnWords(pageData, instruction, place) {
       const rest = words.filter((w) => !namesColumn.includes(w));
       if (!rest.length) continue;
 
-      // A place named in the question must not be contradicted by the row:
-      // where some row carries the place, only those rows can answer.
+      // Where some row carries the named place, only those rows answer.
       const carriesPlace = (r) => placeWords.some((w) => w.length > 2 && wordMatchesText(w, String(r[0] || "").toLowerCase()));
       const placeRows = placeWords.length ? (table.rows || []).filter(carriesPlace) : [];
       for (const row of table.rows || []) {
@@ -4774,8 +3855,7 @@ function findOnPage(pageData, { wants, place, day }) {
   for (const row of pageValueCandidates(pageData)) {
     const text = (row.text || "").toLowerCase();
     if (!/\d/.test(text)) continue;
-    // Every requested aspect must hold: "max temperature" needs both a
-    // maximum and a temperature, or "Max wind 20 mph" would answer it.
+    // Every requested aspect must hold ("max temperature" is not "Max wind").
     if (known.every((concept) => conceptMatches(concept, text))) hits.push(row);
   }
   return hits.length ? hits.slice(0, 6) : null;
@@ -4790,28 +3870,15 @@ function pageValueWants(text) {
   }
   // A bare "high" or "max" with nothing else is a qualifier, not a subject.
   if (wants.length === 1 && (wants[0] === "high" || wants[0] === "low")) return [];
-  // "Chance of rain" matches the rainfall terms too, and every want has to
-  // hold at once - so keeping both would demand a row that is somehow
-  // measured and forecast together, and nothing on the page would match.
+  // "Chance of rain" drops the rainfall want, or no row could match both.
   if (wants.includes("precipChance")) return wants.filter((w) => w !== "precipitation");
   return wants;
 }
 
 /* ---------------------------------------------------------------------------
- * Matching a hand-written manifest's tools, without a model.
- *
- * Driving the site is the point of this extension; answering questions about
- * it is a bonus. Yet only USGS had a keyword path - the 46 tools across SITE,
- * NOAA and FCP could be reached only through the model, which is off by
- * default because it is slow and huge. So on a NOAA page almost nothing
- * worked, despite seventeen verified tools sitting right there.
- *
- * The tool definitions already carry everything needed to match against:
- * a name, a description written in the user's vocabulary, and enumerated
- * argument values. Scoring an instruction against those reaches every tool
- * with no model at all. A hand-written manifest is preferred over GENERIC's
- * selector guessing whenever it matches, because it was verified against the
- * real site.
+ * Matching a hand-written manifest's tools without a model: each tool's name,
+ * description and enum values are scored against the instruction. A matching
+ * manifest tool beats GENERIC, since it was verified on the real site.
  */
 function toolVocabulary(def) {
   // "noaaSetBasemap" -> "noaa set basemap"; the route prefix is noise.
@@ -4825,20 +3892,10 @@ function toolVocabulary(def) {
   return { fromName, description: (def.description || "").toLowerCase(), enums };
 }
 
-// "Click Alaska" and "select Alaska" ask for exactly the same thing, but a
-// tool's name carries only one verb - selectState - and scoring against that
-// literal word gave the synonym someone actually typed nothing at all. So
-// "select alaska" worked and "click alaska" planned nothing.
-//
-// Grouped rather than flattened, because the families are not interchangeable
-// with each other: "open the layers panel" and "set the basemap" are
-// different requests, and collapsing every verb into one would make them
-// score alike.
+// Verbs in families, so "click Alaska" reaches selectState. Families are not
+// merged: "open the panel" and "set the basemap" differ.
 const VERB_FAMILIES = [
-  // "use" and "make" are out: they are verbs, but they are also ordinary
-  // words in ordinary labels. With them in, a link called "Terms of Use"
-  // scored against any instruction containing "click" - twice, once for
-  // "click" and once for "use" - and reached the threshold on verbs alone.
+  // Not "use" or "make": ordinary words in labels ("Terms of Use").
   ["select", "choose", "pick", "click", "tap", "press", "set", "switch", "change"],
   ["toggle", "turn", "enable", "disable", "check", "uncheck", "tick"],
   ["open", "expand", "show", "display", "reveal"],
@@ -4851,19 +3908,8 @@ function verbFamily(word) {
   return VERB_FAMILIES.find((f) => f.includes(word)) || null;
 }
 
-// A verb the person misspelled. Typo tolerance covered every label on the
-// page but never the verb in front of it, so "selct thudnerstorms" matched
-// Thunderstorms perfectly and was then thrown away: "selct" matched no
-// control, counted as a missed subject, and one missed against one covered
-// trips the gate. The tolerance here is deliberately tighter than the one for
-// labels - distance 1, five letters up - because the loose budget would read
-// "peak" as a typo of "pick" and quietly discount a word that means a great
-// deal on a river page. A near-miss of a verb is only ever excused, never
-// treated as a match for anything.
-// Two letters the wrong way round is the commonest typo there is, and edit
-// distance scores it as two changes rather than one - so "clcik" was never
-// recognised as "click", and an instruction with one transposed pair in its
-// verb matched nothing at all.
+// A misspelt verb is excused (distance 1, five letters up), never matched.
+// A transposition counts as one edit ("clcik").
 function isTransposition(a, b) {
   if (a.length !== b.length) return false;
   const at = [];
@@ -4872,17 +3918,9 @@ function isTransposition(a, b) {
     && a[at[0]] === b[at[1]] && a[at[1]] === b[at[0]];
 }
 
-// Whether a request names a control, allowing for the way people type.
-// "click gage hgith and click monitoring locatin with dischargae" names two
-// controls exactly, in the sense that matters, and cost three model
-// decisions and fifty-one seconds because none of them matched a label
-// character for character.
-//
-// Word by word rather than by overall likeness, because likeness alone
-// cannot tell "gage hgith" from "gage height" (27% apart) without also
-// letting "7 days" match "30 days" (29%). Same number of words, digits
-// identical - a number is never a typo of another number, which is what
-// separates those two cases - and every other word within a letter or two.
+// Whether a request names a control, allowing for typing: word by word, same
+// number of words, digits identical, other words within a letter or two
+// ("gage hgith" yes, "7 days" vs "30 days" no).
 function closeName(said, label) {
   const a = String(said || "").split(" ").filter(Boolean);
   const b = String(label || "").split(" ").filter(Boolean);
@@ -4892,24 +3930,14 @@ function closeName(said, label) {
   for (let i = 0; i < a.length; i++) {
     if (a[i] === b[i]) continue;
     differed = true;
-    // A figure is compared as a figure. "huc-8" and "HUC-08" are the same
-    // number written two ways, and holding digits to the letter made the
-    // request name nothing on a page that plainly carried it - the same
-    // string-for-number mistake as comparing "8" with "08" elsewhere. Still
-    // exact in value, so 7 days and 30 days remain different things.
+    // Figures compared as figures ("huc-8" is "HUC-08").
     if (/\d/.test(a[i]) || /\d/.test(b[i])) {
       if (/^\d+$/.test(a[i]) && /^\d+$/.test(b[i]) && Number(a[i]) === Number(b[i])) continue;
-      // 8 and 08 differ as text and not as figures, so the phrases differ
-      // while nothing was misspelt - which the slip count alone cannot see.
+      // Differing figures that are equal still count as differing text.
       return false;
     }
-    // The page's word is the stem of the word that was typed. "Switch to a
-    // logarithmic scale" found nothing on a page whose control is called
-    // "Log", and the two are the same word - one of them finished. Only this
-    // way round: the page's own label is the authority, so a label that is a
-    // prefix of what somebody typed is that label said at greater length.
-    // Three characters at least, or every label beginning "da" matches
-    // "data", and only where everything else in the phrase matched exactly.
+    // The page's word may be the stem of the typed one ("Log" for
+    // "logarithmic"), three characters up, single-word only.
     if (b[i].length >= 3 && a[i].startsWith(b[i]) && a.length === 1) {
       slips += 1;
       continue;
@@ -4919,19 +3947,12 @@ function closeName(said, label) {
     if (d > room) return false;
     slips += d;
   }
-  // A whole phrase of near-misses is not a typo, it is a different phrase.
-  // Counted on having differed at all rather than on the edits, since "huc 8"
-  // and "huc 08" are not the same text and required no correcting.
+  // More than three slips is a different phrase.
   return differed && slips <= 3;
 }
 
 function looksLikeMisspelledVerb(word) {
-  // Four, not five. A dropped letter makes a five-letter verb four letters
-  // long - "clik", "pres", "slect" - and the length floor was rejecting
-  // exactly the typo it was written to catch: "clik compair two weks" was
-  // not read as an instruction at all, while "clcik", which keeps its
-  // length, was. The verb it is compared against still has to be a long
-  // one, so nothing here turns a short word into a verb.
+  // Four letters, not five: a dropped letter makes "click" "clik".
   if (!word || word.length < 4 || verbFamily(word)) return false;
   return VERB_FAMILIES.some((family) =>
     family.some((verb) => verb.length >= 5
@@ -4939,8 +3960,7 @@ function looksLikeMisspelledVerb(word) {
         || isTransposition(verb, word))));
 }
 
-// A tool's name word against the instruction, with any verb standing in for
-// the rest of its family.
+// A tool's name word against the instruction, any verb standing for its family.
 function nameWordHit(word, text) {
   const family = verbFamily(word);
   if (!family) return wordMatchesText(word, text);
@@ -4951,39 +3971,19 @@ function nameWordHit(word, text) {
   return false;
 }
 
-// pageClick, pageFill and their neighbours take a real CSS selector. Nothing
-// in a typed sentence is one, but the argument is a free string, so scoring
-// filled it with whatever words were left over: "set the basemap to
-// satellite" planned pageClick{selector: "basemap satellite"}. The verb
-// families made it total - select, choose, pick and set all reach pageClick's
-// name word - so it hijacked nearly every command before the planner that
-// actually reads the page ever ran.
-//
-// These tools are reachable two ways that do work: planGenericTool, which
-// matches against a live inventory and emits the selector it found, and the
-// model, which is shown that same inventory. Neither needs this one.
-// A selector is the clearest case, but not the only one: pagePickRadio needs
-// the radio group's name attribute, which nobody types either - planned blind
-// it filled group and value with the same leftover words and picked a group
-// that does not exist.
+// Tools that need a real CSS selector or radio group name are not planned from
+// typed words; planGenericTool and the model reach them with real selectors.
 function needsRealSelector(def) {
   const props = (def.parameters && def.parameters.properties) || {};
   const required = (def.parameters && def.parameters.required) || [];
-  // A url belongs here too. meaningfulWords strips punctuation before any of
-  // this runs, so "read the url https://waterdata.usgs.gov/wi" arrives as
-  // "https waterdata usgs gov wi" - a real URL cannot survive the trip, and
-  // anything that does survive is not one.
-  // Some tools say so outright, because the giveaway is not in the schema:
-  // pageMcpCall's "name" must be one the page declared, and no sentence
-  // contains it.
+  // A url too (punctuation is stripped before this runs), and tools that say
+  // they need page knowledge.
   if (def.needsPageKnowledge) return true;
   return ["selector", "group", "url"].some((k) => Boolean(props[k]) && required.includes(k));
 }
 
-// A near-miss on a short word is usually another word: "need" is a letter
-// from "feed", and "what do I need to do before I can pick a state" fetched a
-// captured data feed. A typo keeps its first letter - "zom" for zoom - so a
-// short word's near-miss counts only from a word that starts the same way.
+// A short word's near-miss counts only if it starts the same way ("need" is
+// not "feed").
 function shortFuzzyFair(w, text) {
   if (w.length > 4) return true;
   return String(text).toLowerCase().split(/[^a-z0-9]+/).some((t) => t && t[0] === w[0] && wordMatchesText(w, t));
@@ -4993,8 +3993,7 @@ function scoreManifestTool(def, words, instruction) {
   const text = instruction.toLowerCase();
   let score = 0;
 
-  // The tool's own name is the strongest signal: "set basemap" naming
-  // setBasemap is not a coincidence.
+  // The tool's own name is the strongest signal.
   const nameWords = fromName.split(/\s+/).filter((w) => w.length > 2);
   for (const w of nameWords) {
     const hit = nameWordHit(w, text);
@@ -5004,8 +4003,7 @@ function scoreManifestTool(def, words, instruction) {
   const hits = (w) => { const h = nameWordHit(w, text); return h === "exact" || (h === "fuzzy" && shortFuzzyFair(w, text)); };
   if (nameWords.length && nameWords.every(hits)) score += 4;
 
-  // An enumerated value appearing verbatim all but names the tool -
-  // "satellite" belongs to exactly one.
+  // An enum value said verbatim all but names the tool.
   for (const value of enums) {
     const v = value.toLowerCase();
     if (v.length <= 2) continue;
@@ -5021,8 +4019,7 @@ function scoreManifestTool(def, words, instruction) {
   return score;
 }
 
-// Fills a tool's arguments from the instruction, using the schema to know
-// what kind of value each one wants.
+// Fills a tool's arguments from the instruction, by the schema.
 function argsForTool(def, instruction, words) {
   const props = (def.parameters && def.parameters.properties) || {};
   const required = (def.parameters && def.parameters.required) || [];
@@ -5031,15 +4028,11 @@ function argsForTool(def, instruction, words) {
 
   for (const [key, spec] of Object.entries(props)) {
     if (Array.isArray(spec.enum)) {
-      // Exact across all values first: a correctly spelled option must never
-      // lose to a near-miss on a different one.
+      // Exact across all values before any near-miss.
       const exact = spec.enum.find((v) => wordMatchesText(String(v).toLowerCase(), text) === "exact");
       let hit = exact !== undefined ? exact
         : spec.enum.find((v) => wordMatchesText(String(v).toLowerCase(), text));
-      // An enum value is a machine's word for it, and people use their own:
-      // nobody types "mean". Without this, pageCompute could be picked by
-      // the model and then not filled, because "average" appears nowhere in
-      // mean|sum|max|min|median|count|range.
+      // People's words for enum values ("average" for mean).
       if (hit === undefined) {
         hit = spec.enum.find((v) => (ENUM_SYNONYMS[String(v).toLowerCase()] || [])
           .some((word) => wordMatchesText(word, text)));
@@ -5057,37 +4050,24 @@ function argsForTool(def, instruction, words) {
       continue;
     }
     if (spec.type === "array") continue; // defaults are better than a guess
-    // A free string: quoted text, else the words the tool's own name does not
-    // already account for.
+    // A free string: quoted text, else the words the tool's name does not cover.
     const quoted = instruction.match(/["']([^"']{2,60})["']/);
     if (quoted) { if (!spec.pattern || new RegExp(spec.pattern, "i").test(quoted[1])) args[key] = quoted[1]; continue; }
-    // The tool's own name words, plus whatever stood in for them. Stripping
-    // only the literal name left the synonym in the value: selectState ate
-    // "select alaska" down to "alaska" but handed back "pick alaska".
+    // The tool's name words plus whatever stood in for them ("pick" for select).
     const nameWords = new Set(toolVocabulary(def).fromName.split(/\s+/));
     const standIns = new Set();
     for (const w of nameWords) for (const v of (verbFamily(w) || [])) standIns.add(v);
-    // The word naming the calculation is not part of the thing calculated:
-    // "average reservoir storage" fills fn=mean, and of should be "reservoir
-    // storage", not the whole phrase - which matched no column at all.
+    // The calculation's word is not part of its subject ("average reservoir
+    // storage" is mean of "reservoir storage").
     const leftover = words.filter((w) => !nameWords.has(w) && !standIns.has(w)
       && !(args.fn !== undefined && AGGREGATE_WORDS.has(w)));
     if (!leftover.length) continue;
     const value = leftover.join(" ");
-    // Some free strings are only free in type. A url is a url and a hex
-    // colour is a hex colour; filling either with leftover words produced a
-    // tool call that could only fail, having first won the plan and shut out
-    // the planner that would have got it right.
+    // Some free strings have a pattern (a url, a hex colour); leftover words that
+    // do not fit it are not filled in.
     if (spec.pattern && !new RegExp(spec.pattern, "i").test(value)) continue;
 
-    // A state argument takes a state. "What is the current stage" filled one
-    // with the words "what stage" - "stage" is one letter from "state" and
-    // the leftovers were whatever the tool's name did not claim - so a
-    // question about a river's level won the plan as a request to jump to a
-    // state that does not exist, and the answer was "don't recognize 'what
-    // stage' as a US state". Nothing about that told anyone what went wrong.
-    // Same reasoning as the url and hex-colour check above: some free strings
-    // are only free in type.
+    // A state argument takes a real state ("what stage" is not one).
     if (/state/i.test(key) && !findStateInText(value)) continue;
     args[key] = value;
   }
@@ -5097,36 +4077,19 @@ function argsForTool(def, instruction, words) {
   return args;
 }
 
-// Driving the site is the primary job; answering about it is the bonus. So an
-// instruction phrased as an action is treated as one, and only a question
-// goes looking for data first.
-//
-// Ordering alone cannot decide this. Control-first everywhere would send
-// "gage height in Alaska" to usgsSetParameter - changing the page instead of
-// answering - because the words overlap a control's name. Data-first
-// everywhere buries the main purpose. The verb settles it: "set the parameter
-// to gage height" acts, "gage height in Alaska" answers.
+// An instruction phrased as an action acts; only a question looks for data
+// first. The verb decides: "set the parameter to gage height" acts, "gage
+// height in Alaska" answers.
 const CONTROL_VERB = /\b(click|press|select|deselect|unselect|choose|pick|set|change|switch|toggle|turn|enable|disable|activate|deactivate|open|close|expand|collapse|show|hide|display|search|look ?up|find|type|enter|download|zoom|group|sort|view|go to|navigate|apply|reset|clear|check|uncheck|tick|untick)\b/i;
 
-/* "Do this and tell me that."
- *
- * "graph the discharge and tell me the most recent flow value" graphed the
- * discharge and stopped: every path that acts finishes when the action
- * lands, and none of them knew a question was waiting behind it. Five of the
- * twenty prompts on a gauge page did the first half perfectly and never
- * answered. So the sentence is cut where the question starts, the action
- * runs through everything that runs actions, and the question is asked of
- * the page that action left behind.
- *
- * Only where the first half is an action - "explain what this map shows and
- * how to read it" is one question, not a step and a question.
+/* "Do this and tell me that": the sentence is cut where the question starts,
+ * the action runs, and the question is asked of the page it left. Only where
+ * the first half is an action.
  */
 const ACTS_FIRST = /^\s*(?:please\s+)?(?:click|press|tap|select|choose|pick|set|change|switch|toggle|turn|enable|disable|open|close|expand|collapse|show|hide|display|search|look\s*up|find|type|enter|zoom|view|go|navigate|graph|plot|chart|get|put|play|bring|pull|take|load|move|filter|sort|apply)\b/i;
 const THEN_ASKS = /^(.+?\S)(?:\s*,\s*|\s+)(?:and\s+(?:then\s+)?|then\s+)((?:tell\s+me|explain|describe|summari[sz]e|say|list|report|give\s+me\s+(?:the\s+)?(?:value|number|reading|date|figure)|what|which|how|where|when|whether|is\s|are\s)\b.*)$/i;
-// The question first, the action after it: "which flood years can I choose
-// after opening the flood maps" opened the maps and never answered - the
-// sentence did not read as an action with a question, so the question was
-// lost once the action was found in it.
+// Or the question first and the action after ("which flood years can I choose
+// after opening the flood maps").
 const AFTER_DOING = { opening: "open", turning: "turn", choosing: "choose", selecting: "select", picking: "pick",
   clicking: "click", pressing: "press", showing: "show", setting: "set", switching: "switch", enabling: "enable",
   expanding: "expand", loading: "load", filtering: "filter" };
@@ -5142,29 +4105,19 @@ function actThenAsk(instruction) {
   return { act, ask };
 }
 
-/* The second half of "do this and tell me that": read what the action left
- * on the page and answer from it. The action's own result is kept whole -
- * its card, its steps, its verdict - and the answer is added to it, so a
- * row that did the click and could not answer still shows the click.
+/* The second half: read what the action left and answer from it, keeping the
+ * action's own card and steps.
  */
-/* The answer in a reader's reply, whatever shape it came in.
- *
- * A reader is asked for {"answer": ...} and a 3B writes what it likes -
- * {"explanation": ...}, {"value": "2.86 ft"}, {"amount": "0", "unit": "mi"},
- * a bare number. Two places read these replies and each had its own list of
- * field names: the reading inside a run accepted any field but only answers
- * longer than eight characters, so "2.86 ft" and "low" were thrown away; the
- * question asked after an action accepted five named fields and nothing
- * else, so three answers on one gauge page came back as "the model gave no
- * answer". One reading of a reply, for both.
+/* The answer in a reader's reply, whatever shape a small model gave it
+ * ({"answer"}, {"value"}, {"explanation"}, a bare number). One reading for
+ * every caller.
  */
 const NOT_AN_ANSWER = /^(?:click|check|select|type|read|find|search|finish|true|false|null)$/i;
 function answerTextOf(step, raw = "") {
   const s = step && typeof step === "object" ? step : {};
   const usable = (v) => (typeof v === "number" && Number.isFinite(v)) ? String(v)
     : (typeof v === "string" && v.trim() && !NOT_AN_ANSWER.test(v.trim())) ? v.trim()
-    // An object of findings - {"Major Flood": "...", "Minor Flood": "..."} -
-    // is an answer laid out as a table.
+    // An object of findings is an answer laid out as a table.
     : (v && typeof v === "object" && !Array.isArray(v)) ? Object.entries(v)
       .filter(([, x]) => typeof x === "string" || typeof x === "number")
       .map(([k, x]) => `${k}: ${x}`).join("; ")
@@ -5182,14 +4135,11 @@ function answerTextOf(step, raw = "") {
     const got = usable(v);
     if (got) return [got, k === "amount" ? usable(s.unit) : ""].filter(Boolean).join(" ");
   }
-  // Prose with no JSON around it is an answer too - and so is JSON the parser
-  // gave up on, cut short or malformed, read as its own keys and values.
+  // Prose without JSON is an answer, and so is JSON the parser gave up on.
   const text = String(raw || "").trim();
   if (text && !text.includes("{")) return text.slice(0, 600);
   if (text) {
-    // An answer cut off mid-sentence - the reply ran out before its quote closed.
-    // Escapes are part of the string. Read as the end of it, "an image of
-    // \"Snow Course\"" came back from CDEC as "The page shows an image of \".
+    // An answer cut off before its quote closed; escapes stay part of the string.
     const unescape = (t) => String(t || "").replace(/\\(["\\/])/g, "$1").replace(/\\n/g, " ").replace(/\\$/, "").trim();
     const cut = text.match(/"(?:answer|explanation|summary|response|text)"\s*:\s*"((?:[^"\\]|\\.){8,}?)\\?$/i);
     // A few words and a dangling quote is not an answer, cut short or not.
@@ -5202,22 +4152,14 @@ function answerTextOf(step, raw = "") {
   return usable(s.why) || usable(s.reason) || "";
 }
 
-/* Where a page says almost nothing in text, what it shows is in its names.
- *
- * weather.gov's front page is an image and a list of links: the hazards
- * legend - Flash Flood Warning, Hurricane Warning, Wind Advisory - is links,
- * and the reader is given text. Asked which warnings are listed, or which
- * is the most severe, a 3B answered with the sidebar's temperature, the only
- * text there was. Only on a thin page - a page with real text keeps to its
- * text - the names of what is visible are added, so the question can be
- * answered from what the page actually shows.
+/* On a page with almost no text (weather.gov's front page is an image and
+ * links), the names of what is visible are added for the reader.
  */
 function withNamesWhereThin(seen, controls) {
   const text = String(seen || "");
   const thin = !text || text === "nothing readable" || /no readable data in the DOM/.test(text) || text.length < 260;
   if (!thin) return seen;
-  // The page's own content before its navigation: the site menu is on every
-  // page and says nothing about this one.
+  // The page's own content before its navigation.
   const inNav = (c) => /(?:^|[\s>.#])(?:nav|navbar|header|menu|topnav|topMenu|footer)[\w-]*/i.test(String(c.selector || ""));
   // Links and buttons - what a page lists - not its form fields.
   const listed = (c) => /^(a|link|button)$/i.test(String(c.kind || c.tag || "")) && !/^(text|search|checkbox|radio|submit)$/i.test(String(c.type || ""));
@@ -5232,16 +4174,13 @@ function withNamesWhereThin(seen, controls) {
 
 async function answerAfterActing(res, ask) {
   const out = { ...res };
-  // Some paths answer without a card and let the handler build one later;
-  // that one would not know about the answer, so one is made here.
+  // Paths that answer without a card get one here, so the answer is on it.
   const card = out.display ? { ...out.display } : {
     title: (() => { try { return friendlyToolName((res.toolCall && res.toolCall.name) || res.plannedBy || "Done"); }
       catch (e) { return "Done"; } })(),
     subtitle: "", stats: [], rows: [], note: "", source: "this page",
   };
-  // Said on the card itself, as a row: the note is folded away now, and a
-  // card that did the first half and quietly dropped the question read as
-  // the question having been forgotten.
+  // A dropped question is said on the card, as a row.
   const note = (text) => {
     if (!card) return;
     card.note = card.note ? `${card.note} - ${text}` : text;
@@ -5253,9 +4192,7 @@ async function answerAfterActing(res, ask) {
     note("the action did not work, so the question after it was not answered");
     return out;
   }
-  // "Open infrastructure and tell me what layers it has": the menu just
-  // opened holds the answer, and the reader knows what it holds. Read out
-  // from there, the title, footer links and other menus are not mixed in.
+  // "Open X and tell me what it has": read the menu just opened, not the page.
   if (/\b(?:what|which)\b[^?]*\b(?:has|have|contains?|holds?|includes?|offers?|layers?|options?|items?|in\s+(?:it|there))\b/i.test(ask)) {
     const said = String((activeAsk && activeAsk.instruction) || ask);
     const got = await invokeOnActiveTab("menuNamedIn", [said]).catch(() => null);
@@ -5265,17 +4202,15 @@ async function answerAfterActing(res, ask) {
       return { ...out, answer, display: { ...card, title: answer.slice(0, 60), answer, note: card.note ? `${card.note} - read off the menu it opened` : "read off the menu it opened" } };
     }
   }
-  // "Open demographic data and tell me which charts I can view": what the
-  // action brought up is the answer - the panel's own controls, under the
-  // heading it came with - not the whole page read again.
+  // "Open X and tell me which charts I can view": the panel's controls are the
+  // answer.
   const AFTER_WHAT_CAN = /\b(?:what|which)\b[^?]{0,60}?\b(?:can\s+(?:i|you|we|one|be)\b|(?:i|you|we|one)\s+(?:can|could)\b|are\s+(?:there|available|offered|listed|shown)\b|is\s+available\b|options?\b|choices?\b)/i;
   const AFTER_WHICH_SET = /\b(?:what|which)\b[^?]{0,60}?\b(?:is|are)\s+(?:selected|chosen|set|picked|current(?:ly\s+\w+)?|active|showing|shown)\b/i;
-  // "How many monitor sites are there" after the step that filled that list:
-  // its options, counted, less a placeholder and an "All ..." of them.
+  // "How many ... are there" after filling a list: its options, counted, less a
+  // placeholder and an "All".
   const AFTER_HOW_MANY = /\bhow\s+many\b/i;
   if (AFTER_WHAT_CAN.test(ask) || AFTER_WHICH_SET.test(ask) || AFTER_HOW_MANY.test(ask)) {
-    // What the action brings up can arrive after it returns: the site list
-    // fills from the server once the state is set.
+    // What an action brings up can arrive after it returns.
     await Promise.race([invokeOnActiveTab("settle", [{ quietMs: 400, timeoutMs: 3000 }]).catch(() => null),
       new Promise((r) => setTimeout(r, 5000))]);
     const got = await invokeOnActiveTab("cameSince", []).catch(() => null);
@@ -5302,10 +4237,7 @@ async function answerAfterActing(res, ask) {
       return { ...out, answer, display: { ...card, title: answer.slice(0, 60), answer, note: card.note ? `${card.note} - read off what it opened` : "read off what it opened" } };
     }
   }
-  // The run answered it already. A model working through "click Learn More,
-  // compare the last two weeks, and summarize the difference" reads and
-  // answers inside its own run; asking again spends a turn and overwrites
-  // an answer that came from the page as it was mid-run.
+  // A run that already answered is not asked again.
   if (String(res.answer || (res.display && res.display.answer) || "").trim()) return res;
   const status = await modelStatus().catch(() => null);
   if (!(status && status.ready)) {
@@ -5313,18 +4245,13 @@ async function answerAfterActing(res, ask) {
     note("the action ran; answering the question needs the local model, which is not loaded");
     return out;
   }
-  // What the action brought up is the point, so the page is given time to
-  // arrive and to draw it - a graph switching series or a table opening
-  // happens after the click returns.
+  // Give the page time to draw what the action brought up.
   await waitForPageLoad();
-  // A navigation the action started late - a redirect after a geocode, a
-  // jump menu's Go - is waited out before anything is read: the page about
-  // to be left is otherwise read twice, found stable, and answered from.
+  // A late navigation (a redirect, a jump menu's Go) is waited out first, or
+  // the old page is read.
   await waitForNavigation(await currentTabUrl(), 1500);
-  // Until the page stops changing, not a fixed pause. The NWPS FAQ and the
-  // hydrologic discussion arrive after the page says it has loaded, and a
-  // reader handed the page at nine hundred milliseconds answered "not on
-  // this page" about text that came a second later.
+  // Until the page stops changing, not a fixed pause: some content arrives after
+  // the page says it has loaded.
   const readNow = async () => {
     forgetInventory();
     const r = await invokeOnActiveTab("readPage", []).catch(() => ({ ok: false }));
@@ -5342,10 +4269,7 @@ async function answerAfterActing(res, ask) {
     const named = await invokeOnActiveTab("inventory", [{}]).catch(() => ({ ok: false }));
     seen = withNamesWhereThin(seen, controlsForModel((named.ok && named.result) || { controls: [] }));
   } catch (e) { /* the text alone, then */ }
-  // What the action put in front of the person, by name. "open the map
-  // layers panel and tell me which layers are available" opened the panel,
-  // and the layers are checkboxes - their names are controls, not text, and
-  // the reader was shown text only, so it said the page did not list them.
+  // What the action showed, by name: a panel's layers are checkboxes, not text.
   try {
     const inv = await invokeOnActiveTab("inventory", [{}]).catch(() => ({ ok: false }));
     const choices = ((inv.ok && inv.result && inv.result.controls) || [])
@@ -5359,11 +4283,8 @@ async function answerAfterActing(res, ask) {
         "choices on the page now:", ...choices.map((c) => `  ${c}`)].filter(Boolean).join("\n");
     }
   } catch (e) { /* the page text is still there to answer from */ }
-  // The data the action loaded, named by the control that was pressed.
-  // "Graph Turbidity..." says which series the question after it is about;
-  // the most recent request does not - USGS reuses data it already fetched,
-  // and "graph the turbidity and tell me the latest value" was answered with
-  // the discharge, which happened to have been fetched last.
+  // The data the action loaded, named by the control pressed, not the most
+  // recent request (USGS reuses data it fetched earlier).
   const acted = [res.display && res.display.title,
     ...((res.history || res.steps || []).map((h) => h && h.label))].filter(Boolean).join(" ");
   const data = await pageDataLines(`${ask} ${acted}`);
@@ -5392,48 +4313,35 @@ async function answerAfterActing(res, ask) {
   return out;
 }
 
-// A question is not a command for carrying a verb. "What sectors can I
-// choose from" was an instruction because of "choose", and with no model
-// to say otherwise the page layer chose a sector and pressed Search. The
-// first word decides: one that opens a question stays a question. Only
-// the wh-words - "can you click search" is a polite command, not a question.
+// A question is not a command for containing a verb: a leading wh-word makes
+// it a question. "can you click search" is a polite command.
 const QUESTION_LED = /^\s*(?:(?:up\s+to|as\s+of|in|at|on|for|by|from|since|until|during)\s+)?(?:what(?:'s)?|which|how|where|when|who|whose|why)\b/i;
 function isCommand(instruction) {
   if (QUESTION_LED.test(instruction || "")) return false;
   if (CONTROL_VERB.test(instruction || "")) return true;
-  // "Filter to arizona", "limit results to idaho": asking for a filter is
-  // asking for something done, not a question about Arizona.
+  // Asking for a filter is asking for something done.
   if (/^\s*(?:please\s+)?(?:filter|limit|narrow|restrict|only\s+show)\b/i.test(instruction || "")) return true;
-  // "Go back one day", "use UTC time": led by a verb that names no control
-  // but asks for something done all the same.
+  // "go" and "use" lead requests too ("go back one day", "use UTC time").
   if (/^\s*(?:please\s+)?(?:go|use)\b/i.test(instruction || "")) return true;
   // "Define a custom base period from 1991 to 2020" sets two boxes.
   if (RANGE_IN.test(instruction || "")) return true;
-  // A verb with a typo in it is still a verb. "clcik 30 days" was not
-  // recognised as an instruction at all, so every path that acts was skipped
-  // and it fell through to the lookups, which reported that nothing matched
-  // a place or a measurement. One transposed pair should not turn pressing
-  // something into a question about hydrology.
+  // A verb with a typo is still a verb ("clcik 30 days").
   const first = String(instruction || "").trim().split(/\s+/)[0] || "";
   return looksLikeMisspelledVerb(first.toLowerCase());
 }
 
-// Words the chosen tool did not account for. Silently discarding them is how
-// "zoom in on alaska" became a bare zoom: the action ran, the map moved, and
-// the place was gone - indistinguishable from success.
+// Words the chosen tool did not account for, so a dropped place is not
+// mistaken for success.
 function wordsLeftOver(def, args, words) {
   const consumed = new Set(toolVocabulary(def).fromName.split(/\s+/));
   for (const value of Object.values(args || {})) {
     for (const w of String(value).toLowerCase().split(/[^a-z0-9]+/)) if (w) consumed.add(w);
   }
-  // A synonym that stood in for the tool's verb was accounted for, even
-  // though it never appears in the tool's name.
+  // A synonym standing in for the tool's verb is accounted for.
   return words.filter((w) => !consumed.has(w) && !CONTROL_VERB.test(w) && !verbFamily(w));
 }
 
-// A bounding box gives both a centre and a sensible zoom: a big state has to
-// be further out than a small one to fit on screen. Tuned against the zoom
-// values the NOAA map itself writes into its URL.
+// A bounding box gives a centre and a zoom (tuned to NOAA's own URLs).
 function viewForBox(box) {
   const [w, s, e, n] = box;
   const span = Math.max(Math.abs(e - w), Math.abs(n - s));
@@ -5441,20 +4349,12 @@ function viewForBox(box) {
   return { lon: (w + e) / 2, lat: (s + n) / 2, zoom };
 }
 
-// On a map, "zoom in on Alaska" is not a zoom - it is a request to go there,
-// and a relative zoom takes no location, so the place would be dropped.
-//
-// Moving the map directly is preferred over the site's search box wherever
-// the route can: NOAA's search is best-effort by its own manifest's account
-// (its result list was never reachable), so redirecting there produced a
-// confident report and a map that had not moved.
+// On a map, "zoom in on Alaska" means go there. Moving the map directly is
+// preferred to the site's search, which may not move it.
 function redirectToPlace(instruction, routeGlobal, leftovers) {
   if (!leftovers.length) return null;
   const text = leftovers.join(" ");
-  // A date is not a destination. Searching for the nearest thing that looks
-  // like a place is the wrong answer to "make the date august 12 2026", and
-  // typing it into somebody's search box is a real action taken on a real
-  // page on the strength of a guess.
+  // A date is not a destination.
   if (looksLikeDate(instruction) || looksLikeDate(text)) return null;
   const state = findStateInText(text);
   const city = findCityInText(text);
@@ -5480,10 +4380,7 @@ function redirectToPlace(instruction, routeGlobal, leftovers) {
   return { name: search.name, args: { [key]: name.replace(/\b\w/g, (c) => c.toUpperCase()) }, insteadOf: "a relative zoom" };
 }
 
-// Scoring a sentence against tools the page declared. The same scorer the
-// hand-written manifests use, pointed at schemas that arrived at runtime -
-// a declared tool carries a name, a description and an inputSchema, which is
-// everything scoreManifestTool reads.
+// Scores tools the page declared, with the manifest scorer.
 function planDeclaredTool(instruction, tools) {
   const words = meaningfulWords(instruction);
   if (!words.length || !tools || !tools.length) return null;
@@ -5510,32 +4407,20 @@ function planManifestTool(instruction, routeGlobal) {
     .map((def) => ({ def, score: scoreManifestTool(def, words, instruction) }))
     .filter((x) => x.score >= 4)          // a single description word is not enough
     .sort((a, b) => b.score - a.score);
-  // "Click on st johns river" scored noaaSetGaugeProduct a bare 4 and ran it
-  // with product: "st johns river" - a river name poured into an argument
-  // that takes obsFcst, HEFS or LRO. The words that made it win were the
-  // verb; the words that mattered were left over entirely.
-  //
-  // So a bare pass needs the instruction to be mostly about this tool. If
-  // most of what was said goes unaccounted for, the match was the verb and
-  // nothing else, and acting on it invents an answer.
+  // A weak match must cover most of the instruction, or the match was only the
+  // verb.
   if (scored.length && scored[0].score < 7) {
     const leftOver = wordsLeftOver(scored[0].def, argsForTool(scored[0].def, instruction, words) || {}, words);
-    // A majority, and more than one word. "Download csv" leaves "csv" over
-    // and is plainly about downloading; "click on st johns river" leaves
-    // the whole subject over and is about nothing this tool does.
+    // More than half the words, and more than one, left over: not this tool.
     if (leftOver.length >= 2 && leftOver.length > words.length / 2) return null;
   }
   if (!scored.length) {
-    // "show me Texas" names no tool, but on a map page the intent is plain
-    // and the same redirect applies.
+    // "show me Texas" on a map page: go there.
     return redirectToPlace(instruction, routeGlobal, words);
   }
 
-  // A near-tie is usually a coin flip on a real action, but not always. When
-  // the instruction supplies a value, a tool that takes one is what was
-  // meant: "graph discharge" tied siteGraphParameter against
-  // siteListGraphParameters - one sets, one lists - and naming a parameter
-  // settles which. Tools whose arguments cannot be filled at all drop out.
+  // In a near-tie, a tool that takes the value the instruction supplies wins;
+  // tools whose arguments cannot be filled drop out.
   const tied = scored.filter((x) => scored[0].score - x.score < 2);
   const viable = tied
     .map((x) => ({ ...x, args: argsForTool(x.def, instruction, words) }))
@@ -5546,8 +4431,7 @@ function planManifestTool(instruction, routeGlobal) {
     const argCount = (x) => Object.keys(x.args).length;
     const most = Math.max(...viable.map(argCount));
     const takers = viable.filter((x) => argCount(x) === most);
-    // Still tied among tools consuming the same values: genuinely ambiguous,
-    // so refuse rather than guess at a real action.
+    // Still tied: refuse rather than guess.
     if (takers.length > 1) return null;
     chosen = takers[0];
   }
@@ -5559,65 +4443,22 @@ function planManifestTool(instruction, routeGlobal) {
 }
 
 /* ---------------------------------------------------------------------------
- * Did the action actually do anything?
- *
- * Every control path returned whatever the page function returned, and none
- * of them checked the page changed. A click that silently did nothing was
- * indistinguishable from one that worked - both come back without error.
- * That is the same failure shape as every other bug here: plausible, and
- * wrong.
- *
- * verify-usgs.js has done this for one manifest all along (call, read the DOM
- * back, assert it changed). This is the same idea for any action on any page:
- * snapshot the control states, act, wait for the page to settle, snapshot
- * again, and report what moved.
- *
- * Verification never fails the action. If snapshotting is unavailable the
- * result passes through untouched - knowing less about a successful action is
- * better than refusing to perform it.
+ * Did the action do anything? Snapshot the control states, act, let the page
+ * settle, snapshot again, and report what moved. Never fails the action: if
+ * snapshots are unavailable the result passes through.
  */
-// One goal, as many steps as it takes.
-//
-// Everything multi-step here was a hardcoded pair: open a panel then act, or
-// click and if that did nothing try once more. Neither reaches three. And
-// three is the ordinary case on these sites - "enable flood inundation" on
-// water.noaa.gov is press Layers, expand the Flood Inundation accordion,
-// tick the box inside it - so the depth of the hardcoding was the limit on
-// what could be asked for.
-//
-// The loop is the same judgement applied repeatedly: look at the page as it
-// is now, plan the best step toward the words not yet accounted for, run it,
-// look again. What makes it terminate is progress - a step must either
-// account for a word or reveal controls that were not there before. A step
-// that does neither ends it, which is what stops a page of forty buttons
-// being pressed one after another in the name of a goal it cannot reach.
-//
-// Opening something is progress even though it accounts for no words. That
-// is the whole reason panels exist, and the reason a pure word-coverage loop
-// would stop at the closed door.
-/* The model drives. This is the loop the keyword scorer never was: look at
- * the page, ask the model what to do next, do it, look again. The scorer
- * decides in one shot from words alone and cannot revise; a loop can act,
- * read what came back, and choose differently - which is the only way
- * "compare the last two weeks and summarise the difference" is more than
- * three separate instructions.
- *
- * Controls are passed numbered and chosen by number. Asking a 3B model to
- * emit `toggleFloodInundationMapping` exactly gets something close to it,
- * and close is useless.
- *
- * Nothing here consults scoreControl or planGenericTool. The point is that
- * the decision is the model's; the scorer stays behind "baseline:" so the
- * two can be compared on the same pages rather than quietly blended.
+// One goal, as many steps as it takes: look at the page, plan the step toward
+// the words not yet covered, run it, look again. A step must account for a
+// word or reveal new controls (opening a panel counts), or the loop ends.
+/* The model drives: look at the page, ask the model the next step, do it,
+ * look again. Controls are numbered and chosen by number, since a small model
+ * never types a name exactly. The keyword scorer stays behind "baseline:" so
+ * the two can be compared.
  */
 const AGENT_ACTIONS = new Set(
   ["click", "check", "select", "type", "search", "find", "read", "finish"]);
 
-// The prompt names eight verbs and a 1.5B writes a ninth anyway - "choose",
-// "press", "toggle", "enter" - which are the same eight in other words. The
-// old path spent a turn telling it so and then ended the run over vocabulary,
-// which is the model being right and us discarding it. Folded in before the
-// check, so only a verb that means something genuinely different is refused.
+// Verbs a small model writes for the eight it was given, folded in.
 const ACTION_SYNONYMS = new Map(Object.entries({
   choose: "select", pick: "select", set: "select",
   press: "click", tap: "click", open: "click", follow: "click", activate: "click",
@@ -5627,60 +4468,36 @@ const ACTION_SYNONYMS = new Map(Object.entries({
   answer: "finish", done: "finish", stop: "finish",
 }));
 
-// "Click A and click B" is two requests. The splitter already existed for the
-// keyword path and sat below the model path, so the model never saw the
-// benefit: it got the whole sentence as one goal and had to chain it inside
-// its turn budget, which on a 3B model is several inferences and a page read
-// each. One thing at a time is both faster and far more likely to work.
-//
-// A bare "and" only separates where a verb follows it, because the first half
-// of "click forecasts and outlooks and click key messages" is the name of a
-// control.
+// "Click A and click B" is two requests, run one at a time. A bare "and"
+// separates only where a verb follows ("forecasts and outlooks" is a name).
 const STEP_VERBS = "retrieve|fetch|query|click|press|tap|select|choose|pick|enable|disable|set|show|hide|open|close|search|find|look\\s*up|type|enter|toggle|turn|switch|go|zoom|download|read|plot|graph|chart|tick|untick|uncheck|check|put|change|make|play|view|display|expand|collapse|filter|sort|move|bring|pull|run|navigate|apply|load|reset|clear|remove|delete|build|start|stop|pause|discard|export|save|upload|add|rename|submit|cancel|confirm|refresh|reload|generate|compute|calculate|draw|activate|deactivate|rotate|tilt|pan|name";
 // "and press go", "and hit enter", "and get the forecast" finish the step
-// before them - the Go of a jump menu, the submit of a typed box - and as a
-// step of their own they went looking for a Go button on the page the first
-// half had already left.
-// A request that ends by pressing the button that sends what it set.
+// before them.
 const THEN_PRESS_GO = /\b(?:and|then|,)\s+(?:then\s+)?(?:press|click|hit|tap)\s+(?:the\s+)?(?:go|submit|apply|update|search|enter|ok|view|show|plot)\b(?:\s+button)?\s*[.!]?\s*$/i;
 const FINISHES_THE_STEP = "(?:press|click|hit|tap)\\s+(?:go|enter|submit|search)\\b|submit\\b|get\\s+(?:the\\s+)?(?:forecast|weather|results?)\\b";
 const STEP_BOUNDARY = new RegExp(
   `\\s*(?:,\\s*then\\s+|\\s+then\\s+|\\s+and then\\s+)\\s*`
   + `|\\s*,\\s*(?:and\\s+)?(?!${FINISHES_THE_STEP})(?=(?:${STEP_VERBS})\\b)`
   + `|\\s+and\\s+(?!${FINISHES_THE_STEP})(?=(?:${STEP_VERBS})\\b)`
-  // "switch volume units to acre-feet and distance units to miles" is two
-  // settings. Without a verb after "and" the second stayed glued to the
-  // first and was never set.
+  // "X to A and Y to B" is two settings.
   + `|\\s+and\\s+(?=(?:the\\s+)?[a-z][a-z\\s-]{1,30}?\\s+to\\s+[a-z0-9.-])`
-  // "set the year to 2024, the month to july": a comma before the next
-  // assignment is a step boundary too.
+  // So is a comma before the next "Y to B".
   + `|\\s*,\\s*(?=(?:the\\s+)?[a-z][a-z\\s-]{1,30}?\\s+to\\s+[a-z0-9.-])`
   // "choose cedar rapids as the first scenario and des moines as the second"
   + `|\\s+and\\s+(?=[a-z0-9][a-z0-9\\s().-]{1,40}?\\s+as\\s+(?:the|a|an)\\s+[a-z0-9])`, "i");
 function splitIntoSteps(instruction) {
   return String(instruction || "")
-    // plot, graph and chart are asked for as often as click on these sites -
-    // "turn on 30 days and plot the discharge" read as one clause, so
-    // neither half got the treatment a named control gets.
-    // And a list: "graph the discharge, switch to 30 days, and put it on a
-    // log scale" is three requests, and read as one the span shortcut found
-    // "30 days" in it and did that alone. A comma separates where a verb
-    // follows it, the same test a bare "and" gets.
+    // plot, graph and chart are step verbs too, and a comma followed by a verb
+    // separates steps.
     .split(STEP_BOUNDARY)
-    // Each clause loses its own manners too. The whole instruction is
-    // cleaned before it gets here, which handles courtesy at the ends -
-    // but "click 30 days and then could you show the legend" carries it in
-    // the middle, where only the clause it belongs to can see it.
+    // Each clause loses its own courtesy words.
     .map((t) => plainlyPut(t.trim())).filter(Boolean)
     .flatMap(searchPressOfItsOwn)
     .flatMap(sharedVerbOfTwo)
     .flatMap((part, i, parts) => (parts.length > 1 ? sharedVerbList(part) : [part]));
 }
-/* A list under one verb, in a request of several steps: "choose Sacramento
- * county, active stations only, and search" was two steps, the first of
- * them "choose Sacramento county, active stations only" - one control was
- * set and the other never. Only where each item after the first is more
- * than one word, so "zoom to Denver, Colorado" stays a place.
+/* A list under one verb ("choose X, Y, and search") is a step per item, where
+ * each later item is more than one word ("Denver, Colorado" is a place).
  */
 function sharedVerbList(part) {
   const m = String(part).match(/^\s*((?:please\s+)?(?:choose|select|pick|set|check|tick|turn\s+on|switch\s+on|enable|show|hide|turn\s+off|switch\s+off|uncheck|untick)(?:\s+me)?)\s+(.+)$/i);
@@ -5689,21 +4506,15 @@ function sharedVerbList(part) {
   if (items.length < 2 || items.length > 6 || items.slice(1).some((x) => x.split(/\s+/).length < 2 || x.split(/\s+/).length > 6)) return [part];
   return items.map((x) => `${m[1]} ${x}`);
 }
-/* One verb, two things: "show the train route and the railway crossings" is
- * two layers to show, and as one step the second was never reached - the
- * model pressed Train Route and called the request done. Only a showing or
- * hiding verb, and two short phrases that each start with "the", so a name
- * with "and" in it - "the rivers and lakes layer" - stays whole.
+/* One showing or hiding verb with two "the ..." phrases is two steps; "the
+ * rivers and lakes layer" stays whole.
  */
 function sharedVerbOfTwo(part) {
   const m = String(part).match(/^\s*((?:please\s+)?(?:show|display|open|turn\s+on|switch\s+on|enable|add|hide|turn\s+off|switch\s+off|disable|remove|check|tick|uncheck|untick|select|choose|pick)(?:\s+me)?)\s+(the\s+[a-z][a-z' -]{1,40}?)\s*,?\s+and\s+(the\s+[a-z][a-z' -]{1,40}?)\s*$/i);
   return m ? [`${m[1]} ${m[2]}`, `${m[1]} ${m[3]}`] : [part];
 }
-// The same without "the": "turn on weather forecast and flood maps". Loose
-// enough to cut a name with "and" in it, so the caller splits on it only
-// where no control on the page is called "weather forecast and flood maps".
-// A list as well: "turn on buildings, bridges and railway bridge" turned on
-// two of the three and said it could not.
+// The same without "the", and as a list; the caller splits only where no
+// control is called the whole phrase.
 function sharedVerbLoose(part) {
   const m = String(part).match(/^\s*((?:please\s+)?(?:show|display|turn\s+on|switch\s+on|enable|add|hide|turn\s+off|switch\s+off|disable|remove|check|tick|uncheck|untick|select|deselect)(?:\s+me)?)\s+(.+?)\s*,?\s+and\s+((?:the\s+)?[a-z][a-z' -]{1,40}?)\s*$/i);
   if (!m) return null;
@@ -5711,10 +4522,8 @@ function sharedVerbLoose(part) {
   if (items.length > 8 || items.some((x) => !/^(?:the\s+)?[a-z][a-z' -]{1,40}$/i.test(x) || x.split(/\s+/).length > 5)) return null;
   return { parts: items.map((x) => `${m[1]} ${x}`), joined: `${m[2]} and ${m[3]}` };
 }
-/* A period said at the end: "show heating degree days by month" chose the
- * measure and never pressed Monthly. Only a candidate - the caller splits
- * where the page has a control by that period's name - and never for an
- * order, so "sort the results by year" stays one step.
+/* A trailing period ("by month") is a step where the page has a control by
+ * that name. Never for an order ("sort by year").
  */
 const PERIOD_NAMES = { day: ["daily"], week: ["weekly"], month: ["monthly"], year: ["annual", "yearly", "annually"], hour: ["hourly"] };
 function periodOfItsOwn(part) {
@@ -5724,10 +4533,7 @@ function periodOfItsOwn(part) {
   const unit = { daily: "day", weekly: "week", monthly: "month", yearly: "year", annually: "year", hourly: "hour" }[m[2].toLowerCase()] || m[2].toLowerCase();
   return { rest: m[1].trim(), names: PERIOD_NAMES[unit] };
 }
-/* "And click search" finishes a typed box, and stays with it. After a list
- * choice it is a step of its own: "choose the south platte division and
- * click search" chose the division and never pressed Search.
- */
+// "and click search" after a list choice is a step of its own.
 function searchPressOfItsOwn(part) {
   // A bare "submit" too: "pick fiscal year 2024, and submit" was one step.
   const m = String(part).match(/^(.*\S)\s*(?:,\s*(?:and\s+)?|\s+and\s+)((?:press|click|hit|tap)\s+(?:the\s+)?(?:search|submit)(?:\s+button)?|submit|apply(?:\s+(?:the\s+)?filters?)?)\s*(?:,\s*(?:and\s+)?(.+))?$/i);
@@ -5735,17 +4541,9 @@ function searchPressOfItsOwn(part) {
   return [m[1].replace(/\s*,\s*$/, "").trim(), m[2].trim(), ...(m[3] ? [m[3].trim()] : [])];
 }
 
-// "The second location", "the last one": an ordinal says which row of a
-// pattern the inventory has folded into one control with a count. The words
-// are taken out so what is left can be matched against a name, and the
-// number kept so the right member is the one pressed.
-//
-// Two shapes, both the way people write it: a tail - "view monitoring
-// location for the first location" - and a lead - "click the second view
-// monitoring location". Nothing comes back unless a phrase was actually
-// removed, so a clause without one is untouched, and an ordinal followed by
-// a figure ("the first 30 days") is a span rather than a position and is
-// left alone.
+// "the second location", "the last one": an ordinal picks a row of a pattern
+// the inventory folded into one control. Leading or trailing; an ordinal
+// before a figure ("the first 30 days") is a span.
 const ORDINAL_WORDS = {
   first: 1, second: 2, third: 3, fourth: 4, fifth: 5, sixth: 6, seventh: 7,
   eighth: 8, ninth: 9, tenth: 10, last: -1,
@@ -5773,9 +4571,7 @@ function ordinalNumber(word) {
   return Number.isFinite(n) && n > 0 ? n : null;
 }
 
-// The control's nth member, or null where there is no such member. A
-// pattern of one row has a first and nothing else; "the last" of a pattern
-// too big to have kept every row is not known, and is not guessed.
+// The control's nth member, or null; an unknown "last" is not guessed.
 function nthOf(control, n) {
   if (!control || !n) return null;
   const members = control.members && control.members.length ? control.members : [control.selector];
@@ -5784,24 +4580,14 @@ function nthOf(control, n) {
   return n <= members.length ? { ...control, selector: members[n - 1] } : null;
 }
 
-// The controls a clause names word for word and, where the clause says
-// which of several, the one member meant. Plain matching first: "click
-// first name" is the control called First name, not a control called Name
-// with the ordinal taken off.
-// The compound form first. With a bare "set" earlier in the alternation,
-// "set the time zone to UTC" lost only "set " and "the time zone to UTC"
-// was taken for a name; "switch" and "change", with no bare form, worked.
+// The controls a clause names word for word, and the member it picks. Plain
+// matching first ("first name" is a field). Compound leads first in
+// CLAUSE_LEAD, so "set the time zone to UTC" loses all of "set ... to".
 const CLAUSE_LEAD = /^\s*(?:please\s+)?(?:(?:switch|change|set)\s+(?:it|this|that|the\s+[a-z ]{1,30}?)\s+to|click|press|tap|select|choose|pick|set|toggle|enable|disable|turn\s+(?:on|off)|switch\s+(?:on|off)|check|tick|open|show|hide|pull\s+up|bring\s+up|go\s+to|take\s+me\s+to|(?:go\s+|switch\s+|change\s+)?back\s+to)\s+(?:me\s+)?/i;
-/* The other names a label gives itself. "Hydrologic Ensemble Forecast
- * System (HEFS)" is called HEFS as surely as it is called the long form -
- * that is what the parentheses are for - and "pull up HEFS" matched
- * neither, so it went to a 3B that could not place it either.
- */
+// Other names a label gives itself: "... (HEFS)" is also HEFS.
 function alsoCalled(label, control = null) {
   const t = String(label || "");
-  // A section name added to tell identical controls apart is ours, not the
-  // control's: "Close (National Drought Mitigation Center)" is a Close
-  // button, and must not answer to the centre's name.
+  // A section name we added to tell identical controls apart is not a name.
   if (control && control.section) {
     const own = t.replace(/\s*\([^()]*\)\s*$/, "");
     const flatOwn = own.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
@@ -5811,25 +4597,20 @@ function alsoCalled(label, control = null) {
   const names = [];
   // Its tooltip, where the page gave one that differs from its text.
   if (control && control.hint) names.push(flat(control.hint));
-  // A one-word button is also its action on its row: "Clear" under "Cached
-  // data" answers to "clear cached data".
+  // A one-word button is also its action on its row ("clear cached data").
   if (control && control.context) names.push(flat(`${t} ${control.context}`));
-  // A list number is not part of the name: a contents link reading "15
-  // References" is the References link.
+  // A list number is not part of the name ("15 References").
   const unnumbered = flat(t).replace(/^\d+(?:\s\d+)*\s+(?=[a-z])/, "");
   if (unnumbered && unnumbered !== flat(t)) names.push(unnumbered);
   const m = t.match(/^(.*?)\s*\(([^()]{2,24})\)\s*$/);
   if (m) names.push(flat(m[1]), flat(m[2]));
-  // Every trailing tag, one letter included: "Cedar Rapids (D)" and "Des
-  // Moines (M) (D)" are Cedar Rapids and Des Moines.
+  // Trailing tags come off ("Des Moines (M) (D)").
   const untagged = flat(t.replace(/(?:\s*\([^()]{1,24}\))+\s*$/, ""));
   if (untagged && untagged !== flat(t)) names.push(untagged);
   return names.filter((x) => x.length >= 2);
 }
 
-// A language's own name for itself, read as its English one. Federal pages
-// carry these links by law, written in the language they lead to; a
-// non-Latin one has no letters a-z at all, so words never reach it.
+// A language's own name, read as its English one.
 const LANGUAGE_OWN_NAMES = [
   [/\bespanol\b/, "spanish"], [/\bfrancais\b/, "french"], [/\bportugues\b/, "portuguese"],
   [/\bdeutsch\b/, "german"], [/\bitaliano\b/, "italian"], [/\btieng viet\b/, "vietnamese"],
@@ -5851,9 +4632,7 @@ function namedByClause(all, clause) {
   let namedOtherwise = false;
   const match = (text) => {
     const whole = flat(text);
-    // "clik compair two weks" kept its misspelled verb as part of the name,
-    // so a request with a typo in the verb could never name a control - the
-    // one case this whole path exists to cover.
+    // A misspelt leading verb comes off too.
     let lead = String(text).replace(CLAUSE_LEAD, "");
     if (lead === String(text)) {
       const first = lead.trim().split(/\s+/)[0] || "";
@@ -5861,25 +4640,17 @@ function namedByClause(all, clause) {
         lead = lead.trim().slice(first.length).trim();
       }
     }
-    // "the" is not part of a name. Taken off here and not in CLAUSE_LEAD,
-    // which the vocabulary paths share - they match whole phrases like "the
-    // numbers", and taking the article away there broke them.
+    // "the" comes off here, not in CLAUSE_LEAD, which phrase matching shares.
     const bare = flat(lead).replace(/^the\s+/, "");
     if (!bare && !whole) return [];
-    // The sentence without its articles. "show the legend" is "Show legend"
-    // with a "the" in it, and was matched only loosely - loosely enough that
-    // the location map's Hide legend won it.
+    // The sentence without articles ("show the legend" is "Show legend").
     const plainWhole = flat(String(text).replace(/\b(?:the|a|an|my|this|that)\b/gi, " "));
-    // A request to show never presses a control that hides, and the other
-    // way round. "show the legend" pressed Hide legend - nothing changed,
-    // and the graph's own Show legend sat unpressed beside it.
+    // A request to show never presses a control that hides, and vice versa.
     const says = String(text).trim().toLowerCase();
     const wantsOpen = /^(?:please\s+)?(?:show|open|expand|display|turn\s+on|enable|reveal)\b/.test(says);
     const wantsShut = /^(?:please\s+)?(?:hide|close|collapse|turn\s+off|disable|dismiss)\b/.test(says);
-    // Only where the rest is the same thing: "show the legend" against Hide
-    // legend. "disable the open water layer" against a layer called Open
-    // Water is a name that happens to start with a verb, not the opposite of
-    // the request.
+    // Only where the rest is the same thing: a layer called "Open Water" is a
+    // name, not the opposite of "disable".
     const requestRest = plainWhole.replace(/^(?:please\s+)?(?:show|open|expand|display|turn\s+on|enable|reveal|hide|close|collapse|turn\s+off|disable|dismiss)\s+/, "");
     const sameThing = (l) => l.replace(/^(?:hide|close|collapse|dismiss|show|open|expand|reveal)\s+/, "") === requestRest;
     const opposite = (l) => ((wantsOpen && /^(?:hide|close|collapse|dismiss)\b/.test(l))
@@ -5892,30 +4663,23 @@ function namedByClause(all, clause) {
       return l === bare || l === whole || l === plainWhole || closeName(bare, l)
         || alsoCalled(c.label, c).some((a) => a === bare || a === whole || a === plainWhole);
     });
-    // The one on this page, where a link elsewhere wears the same name.
-    // AirNow's "Fire and Smoke Map" is a switch on the map and two links to
-    // fire.airnow.gov; "switch to the fire and smoke map" is the switch.
+    // The control on this page, where a link elsewhere has the same name, unless
+    // the request asks to go somewhere.
     if (named.length > 1 && !/\b(?:go|visit|navigate|take\s+me|website|site)\b/i.test(text)) {
       const here = named.filter((c) => !c.elsewhere && !leavesThePage(c));
       if (here.length && here.length < named.length) named = here;
     }
-    // Where it is, said after what it is. "zoom in on the location map" is
-    // Zoom in, on the map - and the place made the whole sentence a name
-    // nothing wore, so a 3B was asked and pressed Site Location. Cut at each
-    // preposition from the right, and take what is left only where it is
-    // exactly one control's name.
-    // Places only - on, in, at. "to" and "for" carry values ("set time span
-    // to 30 day") and ordinals ("for the second location"), and cutting
-    // there threw the part that mattered away.
+    // Where it is, said after what it is ("zoom in on the location map"): cut at
+    // each on/in/at from the right, and take the rest only if exactly one control
+    // is called it. Not at to/for, which carry values and ordinals.
     if (!named.length && !ordinalIn(text)) {
       const words = bare.split(" ");
       for (let i = words.length - 1; i > 0 && !named.length; i--) {
         if (!/^(?:on|in|at|within|inside)$/.test(words[i])) continue;
         const core = words.slice(0, i).join(" ").replace(/^the\s+/, "");
         if (!core) continue;
-        // What is cut off has to be somewhere on the page, or a word for a
-        // part of one. "Zoom in on omaha" pressed Zoom In and dropped Omaha
-        // without a word - half the request done and reported as all of it.
+        // The cut-off part must be somewhere on the page ("zoom in on omaha" is not
+        // just Zoom in).
         const tail = words.slice(i + 1).filter((w) => !/^(?:the|a|an|this|that|my)$/.test(w));
         const onPage = (w) => /^(?:map|maps|graph|chart|plot|page|table|panel|screen|sidebar|menu|toolbar|left|right|top|bottom|location|site|window|view)$/.test(w)
           || all.some((c) => ` ${flat(c.label)} `.includes(` ${w} `));
@@ -5925,10 +4689,8 @@ function namedByClause(all, clause) {
         if (hits.length === 1) { named = hits; cutExactly = true; }
       }
     }
-    // What kind of thing it is, said after its name. "Open the stations tab"
-    // is the tab called Stations - "tab" is not part of the name, and with it
-    // the clause was a name nothing wore, so it waited on the model. Exactly
-    // one control must wear what is left, as with the place cut above.
+    // The kind said after the name ("the stations tab" is Stations), where exactly
+    // one control wears the rest.
     if (!named.length && !ordinalIn(text)) {
       const core = bare.replace(/\s+(?:tab|button|link|menu item|menu|option|checkbox|check box|toggle|dropdown|drop down|list|box|page|section|panel|pane|item|icon|uploader|upload|tool|widget|form|dialog|window|viewer|picker|selector|control|setting|settings|layer|view)$/, "")
         .replace(/^the\s+/, "");
@@ -5938,34 +4700,17 @@ function namedByClause(all, clause) {
         if (hits.length === 1) { named = hits; cutExactly = true; }
       }
     }
-    // A panel opener is skipped while anything else wears the name, because
-    // pressing the thing that holds what you asked for is not doing what
-    // you asked - "Flood Inundation" is both an accordion and the layer
-    // checkbox inside it, and opening the accordion is not enabling the
-    // layer.
-    //
-    // Where the opener is the only thing with that name, opening it is the
-    // whole of what was asked for: "forcasts and outlooks" on
-    // water.noaa.gov names a dropdown and nothing else.
-    // A control wearing the name as its own label beats one that only
-    // answers to it in parentheses: "open flood inundation mapping" means
-    // the control called that, not Flood Inundation Mapping (FIM) as well.
+    // A panel opener is skipped while anything else wears the name (opening the
+    // accordion is not enabling the layer inside it); alone, opening it is the
+    // request. A control's own label beats a name in parentheses.
     const ownName = named.filter((c) => { const l = flat(c.label); return l === bare || l === whole || l === plainWhole; });
     const byName = ownName.length ? ownName : named;
     const notDoors = byName.filter((c) => !c.opensPanel);
-    // On screen beats behind something. "Choose des moines" with Des Moines
-    // (M) (D) showing in the open panel and a plain "Des Moines" in a closed
-    // one opened the closed one, switching layers under the request.
+    // On screen beats behind something.
     const shown = notDoors.filter((c) => !c.hidden);
     const kept = shown.length ? shown : (notDoors.length ? notDoors : byName);
-    // Whether the name was worn exactly or reached for. The caller needs to
-    // know: an exact name is already handled richly elsewhere, and this only
-    // has to step in where that would miss.
-    // Exactly is the control's own name, letter for letter - the case a later
-    // path handles by comparing labels. Named another way (without its
-    // articles, with a place after it, by the acronym in its parentheses) is
-    // "named": certain, but only this path knows it, so it must not be handed
-    // to one that compares labels and would not recognise it.
+    // Whether the name was worn exactly (a later path handles that by comparing
+    // labels) or reached another way, which only this path recognises.
     exactly = kept.some((c) => { const l = flat(c.label); return l === bare || l === whole; });
     namedOtherwise = !exactly && (cutExactly || kept.some((c) => {
       const l = flat(c.label);
@@ -5974,16 +4719,14 @@ function namedByClause(all, clause) {
     return kept;
   };
   let plain = match(clause);
-  // Two controls of one name, one of them the site-wide search's button:
-  // "click search" on ECHO's form is the form's Search, not the header's.
+  // Two controls of one name, one in the site-wide search: the other one,
+  // unless the request says site.
   if (plain.length > 1 && !/\b(?:site|website|whole\s+site)\b/i.test(clause)) {
     const own = plain.filter((c) => !c.inSiteSearch);
     if (own.length && own.length < plain.length) plain = own;
   }
-  // Identical controls the reader named by their panels, and a request that
-  // names no panel: the first, as when they were folded into one. Split
-  // apart, "click previous map" on droughtmonitor met two Previous Maps,
-  // was called a choice, and pressed Change Maps instead.
+  // Identical controls told apart only by their panels, and a request naming no
+  // panel: the first.
   if (plain.length > 1 && plain.every((c) => c.section)) {
     const ownOf = (c) => flat(String(c.label).slice(0, Math.max(0, String(c.label).length - String(c.section).length - 3)));
     const saidWords = new Set(flat(clause).split(" "));
@@ -5998,18 +4741,13 @@ function namedByClause(all, clause) {
   if (ord && ord.rest && ord.n !== null) {
     const byOrd = match(ord.rest);
     if (byOrd.length) return { named: byOrd, n: ord.n, word: ord.word, how: "ordinal" };
-    // "the first warning" among separate links that are each a warning.
-    // The ordinal path above counts rows of one repeated control; weather.gov
-    // lists Flash Flood Warning, Hurricane Warning and the rest as distinct
-    // links, so "open the first warning listed" found no pattern to count.
-    // The thing named is the first word after the verb; the controls wearing
-    // it, in page order, are what is counted.
+    // "the first warning" among separate links that are each a warning: count the
+    // controls wearing the noun, in page order.
     const noun = (meaningfulWords(String(ord.rest).replace(CLAUSE_LEAD, "")).find((w) => w.length > 3) || "")
       .replace(/s$/, "");
     if (noun) {
       const wearing = all.filter((c) => !c.disabled && c.confidence !== "low"
-        // The thing it is, not a word somewhere in it: "Flash Flood Warning"
-        // is a warning; "Warnings By State" is a list of them.
+        // Ending in the noun: "Flash Flood Warning" is one, "Warnings By State" is not.
         && new RegExp(`\\b${noun}s?\\s*$`, "i").test(String(c.label || "").trim()));
       if (wearing.length >= 2) {
         const pick = ord.n === -1 ? wearing[wearing.length - 1] : wearing[ord.n - 1];
@@ -6017,38 +4755,18 @@ function namedByClause(all, clause) {
       }
     }
   }
-  // The page's own word for the thing that was asked for.
-  //
-  // "Switch to a logarithmic scale" names the control called "Log"; "the
-  // chart key" names "Show legend"; "download the shapefiles" names "GIS
-  // Data". None of them share a word with it, and all three are the only
-  // control on their page that means it - so there is nothing to decide and
-  // no reason to spend a model turn deciding it.
-  //
-  // Held to the same contract as the rest of this: exactly one control, or
-  // nothing. Two controls meaning the same thing is a choice, and choices
-  // are not made here.
+  // The page's own word for the thing asked for ("logarithmic" is "Log", "chart
+  // key" is "Show legend"): exactly one control, or nothing.
   const said = String(clause).replace(CLAUSE_LEAD, "");
   const asked = conceptsInPhrase(said);
-  // Only where the request is that concept and nothing else.
-  //
-  // Without this the tier answers sentences it has no business answering:
-  // "enable the layer with the longest name" resolves "layer" and presses
-  // one, and "show me what the flow is doing" resolves "flow" and presses
-  // the discharge graph - both of them requests whose difficulty is in the
-  // words the concept does not account for. A word left over is a request
-  // this cannot read, and an unread request belongs to the model.
+  // Only where the request is that concept and nothing else; leftover words
+  // belong to the model.
   const spare = asked.size ? leftOverOfConcepts(said, asked) : ["x"];
-  // "Download" and "search" say what to do with a thing, not which thing.
-  // Requiring the label to carry them meant "download the shapefiles" could
-  // not reach "GIS Data", because the page names the thing and the verb is
-  // the person's. They still count as accounted-for words, so the request
-  // is not treated as carrying something unread.
+  // "download" and "search" say what to do, not which thing, but still count as
+  // accounted for.
   const ACTION_CONCEPTS = new Set(["download", "search"]);
   const wanted = new Set([...asked].filter((g) => !ACTION_CONCEPTS.has(g)));
-  // A verb that is itself what controls are called goes with the meaning:
-  // "reset the map" meant "map" alone to this, and pressed Map Filter as the
-  // one control meaning a map, beside "Reset map zoom and position".
+  // A verb that is also a control's name goes with the meaning ("reset the map").
   const verbsNamed = meaningfulWords(said).filter((w) => NAMING_VERB.test(w) && !ACTION_CONCEPTS.has(w));
   if (wanted.size && !spare.length) {
     const byMeaning = all.filter((c) => {
@@ -6057,8 +4775,7 @@ function namedByClause(all, clause) {
       if (verbsNamed.some((v) => !wordMatchesText(v, String(c.label).toLowerCase()))) return false;
       const has = conceptsInPhrase(c.label);
       if (!has.size) return false;
-      // Every concept the request named, and no more. A label meaning one
-      // half of a two-part request is not that request.
+      // Every concept named, and no more.
       for (const g of wanted) if (!has.has(g)) return false;
       return true;
     });
@@ -6069,27 +4786,13 @@ function namedByClause(all, clause) {
   return { named: [], n: null, word: null, how: null };
 }
 
-// Whether the model can answer, asked at most once every few seconds. Every
-// instruction now begins by asking, and that means creating the offscreen
-// document and a message round trip - a cost worth paying once rather than
-// on every keystroke-driven retry. Short-lived on purpose: a model that
-// finishes loading a moment later should be picked up without a reload.
-// What one decision costs on this machine, measured rather than assumed. A
-// turn was 32.6s of a 33.2s request on real hardware, with page work at
-// zero - so every budget expressed in seconds has to be sized against the
-// real figure, and a fixed forty-five seconds a part means the second part
-// of a two-part instruction cannot finish even once.
-// The id is what the engine loads; this is what a person reading a card
-// needs to see. Switching model is a choice somebody makes to get a slower
-// machine to answer, and they cannot tell whether it took effect unless the
-// answer says which model gave it.
+// Model status is cached for a few seconds. modelName: the display name for a
+// model id, so a card says which model answered.
 function modelName(id) {
   return globalThis.WC_MODEL_NAME(id);
 }
 
-// A card's headline, from an answer that may be a paragraph. The first
-// sentence where there is one, because a sentence cut at sixty characters
-// reads as a fault in the extension rather than a long answer.
+// A card's headline: the first sentence of a long answer.
 function headlineOf(text) {
   const t = String(text || "").trim().replace(/\s+/g, " ");
   const stop = t.search(/[.!?](\s|$)/);
@@ -6097,8 +4800,7 @@ function headlineOf(text) {
   return first.length <= 90 ? first : `${first.slice(0, 87)}...`;
 }
 
-// The words somebody would type to ask for this one back, so advice names
-// the model they chose rather than a different one.
+// What someone would type to choose this model again.
 function shortNameFor(id) {
   const m = (globalThis.WC_MODELS || []).find((x) => x.id === id);
   return m && m.aliases && m.aliases[0] ? m.aliases[0] : "qwen";
@@ -6118,24 +4820,9 @@ async function modelStatus({ maxAgeMs = 4000 } = {}) {
   if (modelStatusCache.value && Date.now() - modelStatusCache.at < maxAgeMs) {
     return modelStatusCache.value;
   }
-  // Bounded. Every instruction now begins by asking whether the model can
-  // answer, so anything that can hang here hangs the panel - and a panel
-  // stuck on "checking page..." is far worse than falling back to the
-  // scorer. An offscreen document that has not been created, or is busy
-  // loading weights, must cost a moment and not the whole request.
-  // Create it, then ask. Asking an offscreen document that does not exist
-  // returns nothing, which read as "not ready", which meant the model path
-  // was skipped - and the only other place that created the document was
-  // inside the model path. So it could never start: status said not ready
-  // because nothing had loaded, and nothing loaded because status said not
-  // ready. Creating it here also begins the download, which is the thing
-  // that has to happen first anyway.
-  // The panel, if it is there. Asking the hidden document for its status
-  // created it and warmed it - so a second copy of the model loaded in the
-  // throttled window every time anything checked, competing with the panel's
-  // copy for the same card. Two models of two gigabytes each, on a machine
-  // with eight, is why the panel timed out at 180s in a window that had
-  // measured 13 tokens a second minutes earlier.
+  // Bounded, so a missing or loading document cannot hang the panel. The panel
+  // is asked first; the hidden document is created only if the panel is not
+  // there, so two copies of the model never compete for the GPU.
   try {
     const fromPanel = await chrome.runtime.sendMessage({ target: "panel", type: "panelStatus" });
     if (fromPanel && fromPanel.ok) {
@@ -6144,20 +4831,12 @@ async function modelStatus({ maxAgeMs = 4000 } = {}) {
         loading: !!fromPanel.loading,
         started: !!(fromPanel.ready || fromPanel.loading),
         hasGpu: fromPanel.hasGpu !== false,
-        // Null when it holds nothing. Reporting the default here is what
-        // made the diagnostic announce a mismatch against a model that had
-        // never been loaded.
+        // Null when it holds nothing, never the default.
         model: fromPanel.model || null,
-        // How far along, so the panel can draw a bar rather than the word
-        // "loading". Dropped here before, which is why a panel reopened
-        // part-way through a download had nothing to show.
+        // Progress, so a reopened panel can draw a bar.
         progress: fromPanel.progress || null,
         fraction: typeof fromPanel.fraction === "number" ? fromPanel.fraction : null,
-        // The adapter this window is actually running on. Without this the
-        // panel branch answered every question about the graphics card with
-        // silence - "graphics card" said "not reported yet" and "model fits
-        // this machine" said "n/a" - every single time the panel was the one
-        // in use, which the whole design makes the ordinary case.
+        // The GPU this window runs on.
         gpu: fromPanel.gpu || null,
         where: "panel",
       };
@@ -6176,47 +4855,28 @@ async function modelStatus({ maxAgeMs = 4000 } = {}) {
 
   const value = await Promise.race([
     chrome.runtime.sendMessage({ target: "offscreen", type: "llmStatus" }).catch(() => null),
-    // Six seconds, not one and a half. The document was created and awaited
-    // just above, so a reply normally takes milliseconds; the race is for a
-    // document that died. But with the card busy generating, a status reply
-    // can take longer than 1.5s, and losing the race read as "no model" - so
-    // the page's own matching took over from a model that was ready, and
-    // the suite's sequence checks flipped whenever the machine was loaded.
+    // Six seconds: a busy GPU can be slow to reply, and losing the race read as
+    // "no model".
     new Promise((r) => setTimeout(() => r(null), 6000)),
   ]);
-  // What it said about the machine is worth keeping whatever it said about
-  // the model: the graphics card does not change between one status call and
-  // the next, and it is what decides whether a second model has room.
+  // Machine details are kept whatever the model status said.
   rememberMachine(value);
   // Only a definite answer is worth remembering. "Not loaded yet" changes.
   if (value && value.ready) modelStatusCache = { at: Date.now(), value };
-  // No WebGPU is not a "not yet" - it cannot become true without a reload,
-  // and every instruction was paying up to a second and a half to ask again
-  // on hardware that was never going to answer. Held for the session.
+  // No WebGPU cannot change without a reload: held for the session.
   else if (value && value.hasGpu === false) {
     modelStatusCache = { at: Date.now() + 86400000, value };
   }
-  // A model still loading will finish, so this is held only long enough that
-  // retyping an instruction does not stall on the same probe twice.
-  // Stored as an object rather than null, because the cache check tests the
-  // stored value for truthiness - a null would never be treated as cached,
-  // which is the case that stalls hardest: no offscreen document at all.
+  // A loading model is re-asked soon. Stored as an object, since the cache
+  // check tests truthiness.
   else if (!value || !value.ready) {
     modelStatusCache = { at: Date.now() - 2500, value: value || { ready: false, absent: true } };
   }
   return value;
 }
 
-// Let go of the loaded weights so another model can take their place. The
-// offscreen document reads the choice once at startup and will not swap
-// under a live engine, which is right - the two would disagree about what is
-// in memory - so the document itself has to go.
-// Switch the loaded model. One path, because there were two and only one of
-// them worked: the picker told the offscreen document directly, while
-// "use 3b" closed the document and hoped - and closing fails silently while
-// a large model is loading, so "use 3b" stored the choice and the 8B went on
-// loading underneath it. Three cards in a row said "asked for Llama 3.2 3B,
-// loaded now Llama 3.1 8B".
+// Switches the loaded model through one path: tell the window holding it, and
+// release the offscreen document only if that fails.
 async function switchModelTo(id) {
   if (!id) return { ok: false, error: "no model named" };
   await chrome.storage.local.set({ llmModelId: id });
@@ -6227,27 +4887,19 @@ async function switchModelTo(id) {
       { target: "offscreen", type: "llmUseModel", model: id });
     if (said && said.ok) return { ok: true, model: said.model };
   } catch (e) { /* fall through to closing it */ }
-  // Only if telling it did not work. This is the path that used to fail
-  // without saying so.
+  // Only if telling it did not work.
   await releaseOffscreenModel();
   return { ok: true, model: id };
 }
 
-/* The model, started by the first request that needs it.
- *
- * Nothing loads it ahead of time any more - not the browser starting, not
- * the panel opening - because holding gigabytes for a request that may never
- * come is what slowed people's machines down. So the request that does need
- * it starts it, and waits a short while: weights already in the browser's
- * cache are ready in about ten seconds, and that request is then answered by
- * the model rather than told to come back. A first download takes longer than
- * anyone should sit through, and is reported as what it is.
+/* The model is started by the first request that needs it, never ahead of
+ * time, and waited on briefly: cached weights are ready in about ten seconds;
+ * a first download is reported as such.
  */
 async function startModelIfIdle({ waitMs = 20000 } = {}) {
   let st = await modelStatus({ maxAgeMs: 0 }).catch(() => null);
   if (!st || st.ready || st.hasGpu === false || !(await isLocalModelEnabled())) return st;
-  // Only a load this started is waited on. One already under way was
-  // somebody else's, and its request has already been told.
+  // Only a load this call started is waited on.
   if (st.loading || st.started) return st;
   const chosen = await chrome.storage.local.get("llmModelId").then((g) => g.llmModelId).catch(() => null);
   const id = (chosen && globalThis.WC_MODEL_IDS && globalThis.WC_MODEL_IDS.includes(chosen)) ? chosen : WC_DEFAULT_MODEL;
@@ -6275,13 +4927,8 @@ async function releaseOffscreenModel() {
   } catch (e) { /* nothing loaded; the next instruction creates it */ }
 }
 
-// Ranking the page's controls by what the request means, rather than by the
-// words it happens to share with them.
-//
-// The labels of one page are embedded once and kept until the page is acted
-// on - a hundred and twenty short strings, and the request alongside them.
-// Everything about what counts as close lives here rather than in the
-// offscreen document, which only turns strings into vectors.
+// Ranks the page's controls by meaning (embeddings), not shared words. A
+// page's labels are embedded once and kept until it is acted on.
 let meaningCache = { key: null, labels: null, vectors: null };
 function forgetMeaning() { meaningCache = { key: null, labels: null, vectors: null }; }
 
@@ -6295,18 +4942,8 @@ function cosine(a, b) {
   return (na && nb) ? dot / Math.sqrt(na * nb) : 0;
 }
 
-/* Whether the shortlist can be had at all, remembered.
- *
- * The embedder is a second model - arctic-embed, 1023MB - and on a machine
- * where it will not load, nothing remembered that. Every ask tried again:
- * twice, because ranking embeds the labels and then the request. A live run
- * on a 3B showed the cost of it - about sixteen seconds of a thirty-one
- * second answer went somewhere that was not the model, and every prompt
- * went out at twelve hundred tokens because no shortlist ever came back.
- * Paying for a thing repeatedly and never receiving it is the worst of both.
- *
- * Held for the session rather than forever: a reload is how somebody retries
- * after freeing memory, and that should work.
+/* Whether the embedder can load, remembered for the session so a machine
+ * where it fails does not retry on every ask. A reload retries.
  */
 let embedderFailedAt = 0;
 const EMBEDDER_RETRY_MS = 10 * 60 * 1000;
@@ -6316,18 +4953,12 @@ function embedderIsOut() {
 
 async function embedTexts(texts) {
   if (embedderIsOut()) return null;
-  // The panel first, and the hidden document is not woken to ask. This
-  // called ensureOffscreenDocument() before anything else - creating, on
-  // every single ask, the very document whose second copy of the weights
-  // the panel arrangement exists to avoid, and which the comment below
-  // said it was avoiding.
+  // The panel first; the hidden document is not woken to ask.
   try {
     const fromPanel = await chrome.runtime.sendMessage(
       { target: "panel", type: "panelEmbed", texts });
     if (fromPanel && fromPanel.ok && fromPanel.vectors) return fromPanel.vectors;
-    // The panel is there and could not do it. Nothing else will do better:
-    // the hidden document would load a second copy on a machine that has
-    // just declined to load the first.
+    // The panel tried and failed: the hidden document would do no better.
     if (fromPanel && fromPanel.ok === false) {
       embedderFailedAt = Date.now();
       return null;
@@ -6340,27 +4971,9 @@ async function embedTexts(texts) {
   return res.vectors;
 }
 
-// The controls this request is most likely about, best first. Returns null
-// where meaning cannot be had at all - no WebGPU, the embedder not
-// downloaded - so the caller falls back to offering everything, which is
-// what it did before this existed.
-// One control, so far ahead of the rest that choosing is not a judgement.
-//
-// The bind: a 1.5B cannot chain a four-step instruction, and an 8B cannot run
-// on an ordinary machine - measured at a tenth of a token a second on a
-// laptop where every other check passed. Neither end of that is fixable by
-// choosing a different model.
-//
-// What is fixable is how much of the work the model is asked to do. Matching
-// a request to a control is a similarity problem, and arctic-embed-s does it
-// in 1023MB - less than the 1.5B itself, on a machine that can run neither
-// 8B nor anything like it. Where meaning picks one control out decisively,
-// the model is not asked at all, and what is left for it is sequencing and
-// genuine ambiguity, which is what a small model can still do.
-//
-// Decisive means both: close to the request in absolute terms, and clear of
-// whatever came second. A narrow win is exactly the case that wants a
-// reader, and it still gets one.
+// The controls a request most likely means, best first, or null without an
+// embedder. Where one control is decisively closest (close in absolute terms
+// and clear of the runner-up), the model is not asked at all.
 const MEANING_SURE = 0.62;      // close enough to act on at all
 const MEANING_CLEAR = 0.12;     // and this far ahead of the runner-up
 async function decisiveByMeaning(goal, controls) {
@@ -6376,19 +4989,11 @@ async function decisiveByMeaning(goal, controls) {
   return { control: c, score: first.score, clearBy: first.score - second.score };
 }
 
-// The embedder is a second model, and on a small machine it is the one that
-// breaks it. arctic-embed is 1023MB and loads beside the planner, so a 5GB
-// planner on an 8GB laptop is six gigabytes of weights on a card that has to
-// hold the page as well - which is paging, and paging is the slowness that
-// then gets blamed on the planner.
-//
-// So it is asked for only where there is room for both. Where there is not,
-// ranking by meaning returns nothing and the caller carries on without it,
-// which it is already written to do.
+// The embedder (1023 MB) is used only where there is room beside the planner;
+// otherwise ranking returns nothing and the caller carries on.
 const EMBEDDER_MB = 1023;
-// What the last status call said about the machine. Read rather than asked
-// for: this is consulted from inside a run, and a status call from there can
-// end up waiting on the same window the run is waiting on.
+// Machine details from the last status call, read rather than asked for from
+// inside a run.
 let lastKnownGpu = null;
 let lastKnownPlanner = null;
 function roomForEmbedder() {
@@ -6401,25 +5006,9 @@ function roomForEmbedder() {
   return !(Number.isFinite(binding) && binding > 0 && EMBEDDER_MB > binding);
 }
 
-/* Narrowing when there is no embedder, which on a small machine is always.
- *
- * A word-overlap shortlist was tried here once and reverted: it cost two of
- * the forty-four hand-written cases, because ranking by shared words is the
- * keyword scorer's judgement, and putting that between the page and the
- * model hands the model the scorer's mistakes to choose from.
- *
- * Three things are different now. The domain vocabulary is indexed, so
- * "water level" and "Gage height" are one concept rather than two unrelated
- * strings - which is exactly the case that broke it before. It keeps
- * twenty-four rather than twelve, because the cost of carrying a control
- * the request does not need is a few tokens and the cost of dropping the
- * one it does need is the whole answer. And the prompt already tells the
- * model this is a shortlist and offers {"do":"find"} to see the rest, so a
- * wrong shortlist is recoverable in a way a wrong answer is not.
- *
- * Still only where there is real signal: no word of the request touching
- * anything means no shortlist, and the whole list goes as before. Measured
- * against all four offline sets before being kept.
+/* A shortlist by words when there is no embedder: domain concepts count, it
+ * keeps twenty-four, and only where some word touches a control. The prompt
+ * calls it a shortlist and offers {"do":"find"} for the rest.
  */
 function rankByWords(goal, controls) {
   const asked = conceptsInPhrase(goal);
@@ -6434,20 +5023,17 @@ function rankByWords(goal, controls) {
       if (hit === "exact") score += 3;
       else if (hit) score += 2;
     }
-    // The page's own word for the thing asked for, which is the half that
-    // plain overlap cannot see.
+    // The page's own word for the thing asked for.
     if (asked.size && label) {
       const has = conceptsInPhrase(label);
       for (const g of asked) if (has.has(g)) score += 3;
     }
-    // A value inside a list counts for the list holding it: "select alaska"
-    // names no control, and the dropdown carrying Alaska is the answer.
+    // An option counts for its list ("select alaska" means the state dropdown).
     for (const o of (c.options || []).slice(0, 40)) {
       const t = String(o.text || o.value || "");
       if (t && words.some((w) => wordMatchesText(w, t) === "exact")) { score += 2; break; }
     }
-    // Named whole beats named in part, and another page is where a request
-    // goes only when it asks to go: see shortlistFor.
+    // Named whole beats named in part.
     const own = meaningfulWords(label);
     if (score > 0 && own.length && own.length <= 4 && own.every((lw) => words.some((w) => wordMatchesText(w, lw) === "exact"))) score += 4;
     if (score > 0 && navigatesAway(c) && !GOES_SOMEWHERE.test(String(goal || ""))) score -= 2;
@@ -6473,32 +5059,12 @@ async function rankByMeaning(goal, controls) {
     .sort((a, b) => b.score - a.score);
 }
 
-// The panel first, because Chrome throttles what it cannot see.
-//
-// Measured on one machine, same model, same twelve tokens: 40.7s inside the
-// offscreen document, 0.5s in the panel. Seventy-nine times. Every decision
-// this extension has ever made was made in the hidden one, and every
-// explanation offered for the slowness - memory, the adapter, the weights,
-// the prompt - was looking in the wrong place.
-//
-// Only one of them holds the weights at a time. Two engines on one card is
-// how the first attempt to measure this came back saying the panel was slow
-// too, which cost most of a day.
+// The panel first: Chrome throttles windows it cannot see (40.7 s in the
+// offscreen document vs 0.5 s in the panel). Only one holds the weights.
 let panelHasModel = false;
-// Which window answered the last decision, and why not the other one.
-//
-// Instrumented rather than reasoned about. The panel was moved to twice and
-// used neither time - once because the prompt was built in the wrong place,
-// once because it called itself hidden - and both times the only evidence
-// was that instructions were still slow. A card that says where the decision
-// came from turns that into one line instead of an afternoon.
+// Which window answered the last decision, and why, for the card.
 let lastDecisionBy = null;
-// Doors opened so far in this ask. Two paths open doors - the pursuit loop
-// and the nothing-matched fallback after it - and each kept its own list, so
-// every door the first had tried the second tried again. On the real page
-// the buttons carry no aria-expanded, so nothing marked them open, and "WDFN
-// tools and data" and "Show legend" were each pressed twice for a control
-// that does not exist.
+// Doors opened in this ask, shared by every path so none is pressed twice.
 let doorsOpenedThisAsk = new Set();
 async function panelIsOpen() {
   try {
@@ -6531,12 +5097,8 @@ async function askModelForStep(payload) {
 }
 async function askModelForStepInner(payload) {
   if (askCancelled()) return { ok: false, error: "cancelled" };
-  // Built here, so the panel and the offscreen document are given the same
-  // words. It used to be built inside the offscreen document, which was
-  // fine while that was the only thing that ever saw a model.
-  // A question gets the reading prompt: the page's values and one shape to
-  // answer in, with nothing about controls. Everything else gets the
-  // operating prompt.
+  // The prompt is built here so the panel and offscreen document get the same.
+  // Questions get the reading prompt; everything else the operating prompt.
   const prompt = payload.mode === "choice" ? payload.prompt
     : payload.mode === "read"
     ? (globalThis.WC_BUILD_READ_PROMPT ? globalThis.WC_BUILD_READ_PROMPT(payload) : null)
@@ -6550,11 +5112,7 @@ async function askModelForStepInner(payload) {
       panelHasModel = true;
     }
     try {
-      // The stored choice, not a cached status. The cache can hold whatever
-      // was loaded before a switch, and handing that to the panel makes it
-      // load the model somebody just switched away from - which is how a
-      // run that had chosen the 3B timed out at 180 seconds, the 8B's
-      // allowance, in a window measured at 13 tokens a second.
+      // The stored choice, not a cached status, which may predate a switch.
       const chosen = await chrome.storage.local.get("llmModelId")
         .then((g) => g.llmModelId).catch(() => null);
       const useId = (chosen && globalThis.WC_MODEL_IDS.includes(chosen))
@@ -6566,21 +5124,14 @@ async function askModelForStepInner(payload) {
         timeoutMs: Math.min(turnBudgetFor(useId), payload.timeCapMs || Infinity),
       }));
       if (said && said.ok) {
-        // Parsed here. The caller reads .step, and handing back raw text
-        // would have made every decision the panel served look like the
-        // model planning nothing - silently, which is the worst way.
+        // Parsed here: callers read .step.
         const parsed = globalThis.WC_FIRST_JSON_OBJECT(said.text || "");
         if (!parsed) {
-          // With the text itself. A reply cut off at the token limit is still
-          // an answer - "The D0 through D4 categories represent the level of
-          // drought severity, with D0 indicating abnormally dry..." - and the
-          // salvage that recovers it reads `raw`, which this never carried,
-          // so every such answer was thrown away as "the model got nowhere".
+          // With the raw text, so an answer cut off at the token limit can be salvaged.
           return { ok: false, cost: said.cost, raw: String(said.text || "").slice(0, 1200),
             error: `model did not return usable JSON: ${String(said.text || "").slice(0, 200)}` };
         }
-        // The model named by the window that answered, so a card cannot
-        // credit the one sitting unused in the other.
+        // Credit the model the answering window names.
         if (said.model) {
           modelStatusCache = { at: Date.now(),
             value: { ...(modelStatusCache.value || {}), ready: true, model: said.model } };
@@ -6591,12 +5142,7 @@ async function askModelForStepInner(payload) {
       }
       if (said && said.error) {
         lastDecisionBy = `the panel, which failed: ${String(said.error).slice(0, 60)}`;
-        // Which model failed, and whether it could ever have worked here.
-        // WebLLM's own message is "Error: Out of memory" or a device-lost
-        // line with no model in it, so a card carrying it verbatim said
-        // nothing about the one thing worth changing - and a model that
-        // cannot fit on this machine will fail identically every time it is
-        // asked, silently, for as long as it stays chosen.
+        // Which model failed, and whether it could ever fit this machine.
         const verdict = lastKnownGpu
           ? globalThis.WC_MODEL_FITS(useId, lastKnownGpu) : { fits: true };
         const remedy = verdict.fits ? "" : (() => {
@@ -6614,8 +5160,7 @@ async function askModelForStepInner(payload) {
     }
   }
   if (panelHasModel) {
-    // The panel is gone. Let it drop what it held before the hidden one
-    // loads, so they never overlap.
+    // The panel is gone: it releases its model before the hidden one loads.
     await chrome.runtime.sendMessage({ target: "panel", type: "panelRelease" }).catch(() => {});
     panelHasModel = false;
   }
@@ -6627,44 +5172,14 @@ async function askModelForStepInner(payload) {
   return res;
 }
 
-// What the page can be told to do, in the order the model will see it. Hidden
-// controls are included with what opens them, because a layer behind a panel
-// is still a layer; disabled ones are not, because offering them is a lie.
-// Fewer, without choosing for it. Fifty-two controls is about 657 tokens of
-// prefill on every turn, and prefill is most of what a turn costs - but
-// dropping the ones that look irrelevant to the instruction would put the
-// keyword scorer back in charge of the decision, which is the thing this
-// branch exists to stop.
-//
-// So the pruning is structural and instruction-blind: a control repeated
-// under the same name is one control, a cursor:pointer guess is not a known
-// control, and something hidden with no way to open it cannot be used. What
-// is left is every distinct thing the page can actually be told to do.
-// The cap is the whole list, not a sample of it. Forty-five was cutting a
-// hundred-and-eight-control page in half, so a link past the cutoff could not
-// be chosen however clearly it was named - the model's best remaining option
-// for "click view tabular data" was the disclosure that holds it, and for
-// "click gage height" there was nothing to pick at all, so it spent every
-// turn it had. Hiding the right answer and then judging the choice is not a
-// fair test of a planner. The tokens come back out of what each line costs,
-// not out of how many lines there are.
-// Site furniture: the things every federal page carries and nobody ever
-// means. Pagination, social accounts, the skip link, the cookie notice.
-// Offering them as candidate actions is not neutral - a model choosing from
-// a hundred and twenty options anchors on a shared word, and "click last
-// month of data" landed on "Last page, page 42" because the page carries
-// forty pagination controls all wearing the word last.
-//
-// Structural, not instruction-dependent: these are excluded because of what
-// they are, not because of what was asked, so the same list is offered
-// whatever the request. That distinction is the whole difference between
-// tidying the page and letting the scorer choose.
-// How long a phrase is, in days, wherever it says one. "a month", "last
-// month", "4 weeks" and "30 days" are the same span said four ways, and a
-// control called "30 days" is the same span written a fifth. Converting both
-// sides and comparing is arithmetic, not a synonym table: it works on any
-// page carrying a duration, for any phrasing of one, with nothing written
-// per site.
+// What the page can be told to do, in the order the model sees it. Hidden
+// controls come with what opens them; disabled ones are left out. Pruning is
+// structural and ignores the instruction: repeats are one control, guesses
+// and unopenable hidden controls go. Site furniture (pagination, social
+// links, skip links, cookie notices) is left out for what it is, not for what
+// was asked.
+// SPAN_DAYS: a phrase's span in days, so "a month", "4 weeks" and "30 days"
+// compare by arithmetic, with nothing per site.
 const SPAN_DAYS = { day: 1, week: 7, fortnight: 14, month: 30, quarter: 91, year: 365 };
 const SPAN_WORD_NUM = {
   a: 1, an: 1, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6,
@@ -6678,12 +5193,8 @@ function daysInPhrase(text) {
     const n = /^\d+$/.test(m[1]) ? Number(m[1]) : SPAN_WORD_NUM[m[1]];
     if (n && SPAN_DAYS[m[2]]) return n * SPAN_DAYS[m[2]];
   }
-  // A span with no number in front of it: "the past week", "a full year",
-  // "this month". One of whatever unit is named.
-  //
-  // Not a possessive. "Turn on last year's data for comparison" means the
-  // data from last year - USGS offers it as "Data for same time span in
-  // prior year" - and reading it as a one-year span pressed "1 year".
+  // A span with no number ("the past week") is one unit. Not a possessive:
+  // "last year's data" is not a one-year span.
   const bare = t.match(/\b(?:the\s+)?(?:past|last|previous|this|full|whole|entire|coming|next)\s+(day|week|fortnight|month|quarter|year)\b(?!['’]s)/);
   if (bare) return SPAN_DAYS[bare[1]];
   if (/\bannual(ly)?\b|\byearly\b/.test(t)) return 365;
@@ -6692,18 +5203,13 @@ function daysInPhrase(text) {
   if (/\bdaily\b/.test(t)) return 1;
   return null;
 }
-// Within a tenth of each other is the same span: four weeks and a month are
-// not the same number of days and are plainly the same request.
+// Within a tenth of each other is the same span.
 function sameSpan(a, b) {
   if (!a || !b) return false;
   return Math.abs(a - b) <= Math.max(1, Math.round(Math.max(a, b) * 0.12));
 }
 
-// Furniture the request names is not furniture. "Show me how I know this is
-// an official government website" is the gov banner's "Here's how you know",
-// and leaving it out on principle left the model only the header's menus.
-// Two words of its name in the request, so a stray "page" does not bring
-// every pager back.
+// Furniture the request names (two words of it) is not furniture.
 function furnitureAskedFor(goal, c) {
   const said = meaningfulWords(goal);
   const want = said.filter((w) => w.length > 2 && !CONTROL_VERB.test(w));
@@ -6714,15 +5220,11 @@ function furnitureAskedFor(goal, c) {
 }
 
 function isSiteFurniture(c) {
-  // The control's own name. A section added to tell identical ones apart is
-  // ours: "Previous Map (United States and Puerto Rico (Page 1))" is not a
-  // pager for having "Page" in its panel's name.
+  // The control's own name, without the section we added.
   const whole = String(c.label || "");
   const own = c.section && whole.endsWith(` (${c.section})`) ? whole.slice(0, -(c.section.length + 3)) : whole;
   const label = own.toLowerCase();
-  // goesTo is where the nearest enclosing link points, which the inventory
-  // already works out; there is no href field on these records, so the
-  // first version of this check silently never fired.
+  // goesTo is where the enclosing link points; there is no href field.
   const href = String(c.goesTo || c.href || "").toLowerCase();
   if (/^(skip to|here.s how you know)/.test(label)) return true;
   if (/facebook|twitter\.com|\bx\.com|instagram|youtube|linkedin|flickr|tumblr/.test(href)) {
@@ -6735,23 +5237,15 @@ function isSiteFurniture(c) {
   return false;
 }
 
-// How many controls a decision can be shown, and how many it can be chosen
-// from. Not the same number. drought.gov carries two hundred and thirty, and
-// its map switches - state lines, county lines, Jump to Alaska - sit past the
-// two hundredth in page order, so a list cut at a hundred and twenty before
-// anything was ranked never held them: "jump the map to Alaska" had nothing
-// to match, by meaning or by words. The whole page is ranked and looked up
-// in; only what goes into the prompt is cut.
+// The whole page is ranked and looked up (WHOLE_PAGE); only the prompt is cut
+// (OFFER_MAX). Some sites put key controls past the two hundredth.
 const OFFER_MAX = 120;
 const WHOLE_PAGE = 400;
 
 function controlsForModel(inv, { max = OFFER_MAX } = {}) {
   let all = (inv && inv.controls) || [];
-  // A menu whose items are listed is not offered itself: its items are, and
-  // pressing one opens it first. Offered both, a 4B planned "put the flood
-  // maps on the map" as a press of every menu heading before Flood Maps, and
-  // answered "where are the police stations" by opening Public Services and
-  // stopping there. Kept where the request names the menu.
+  // A menu whose items are listed is not offered itself, unless the request
+  // names it.
   const goal = String((activeAsk && activeAsk.instruction) || "");
   const doors = new Set(all.filter((c) => c.remembered && c.revealedBy).map((c) => c.revealedBy));
   if (doors.size) {
@@ -6772,8 +5266,7 @@ function controlsForModel(inv, { max = OFFER_MAX } = {}) {
     if (seen.has(key)) continue;                     // the same thing twice over
     seen.add(key);
     kept.push(c);
-    // A folded run's member the request names, offered as itself: "fiscal
-    // year 2025" is FY 2025 of the FY buttons folded under FY 2027.
+    // A folded run's member the request names is offered as itself.
     for (const m of namedMembers(goal, c)) { if (kept.length < max) kept.push(m); }
     if (kept.length >= max) break;
   }
@@ -6797,17 +5290,8 @@ function namedMembers(goal, c) {
   return out.slice(0, 3);
 }
 
-// The same scaling on this side. The agent's own clock has to allow at least
-// one turn of whatever is loaded, or it stops the run before the model has
-// had a chance to answer once - and lastTurnMs cannot correct for it, because
-// lastTurnMs only learns from a turn that finished.
-// Which kind of slow, because the advice is opposite.
-//
-// The same 8B does a whole multi-step instruction in ten to thirty-five
-// seconds on a machine with a graphics card, and cannot finish one turn in
-// forty-five on a machine where Chrome fell back to its software renderer.
-// Telling the second one to choose a smaller model is useless: nothing is on
-// the GPU, so every model will crawl.
+// Which kind of slow, since the advice is opposite: a slow GPU wants a
+// smaller model, but Chrome's software renderer makes every model crawl.
 function slowDecisionHint(ms, gpu) {
   const secs = Math.round(ms / 1000);
   if (gpu && gpu.software) {
@@ -6816,8 +5300,7 @@ function slowDecisionHint(ms, gpu) {
         gpu.describedAs ? ` (${gpu.describedAs})` : ""}, which is roughly ten times slower.`
       + " Check chrome://gpu, and that hardware acceleration is on in Chrome's settings";
   }
-  // Says where the picker is, because it moved to the top of the panel, and
-  // an instruction pointing at the place it used to be is worse than none.
+  // Points at the picker where it is now.
   return `one decision takes about ${secs}s on this machine`
     + " - a smaller model, from the picker at the top of the panel, is two to four times quicker";
 }
@@ -6827,15 +5310,9 @@ function turnBudgetFor(modelId) {
   return mb >= 5000 ? 180000 : mb >= 3000 ? 120000 : mb >= 2000 ? 90000 : 45000;
 }
 
-/* What one request may spend on the model, all told.
- *
- * Each stage had its own allowance - a choice, then a plan, then a run of
- * up to three turn budgets - so a request the model could not settle went
- * through all of them: two StreamStats asks took 542 and 543 seconds on a
- * Qwen3 4B, three times its 180-second turn, and ended with nothing. One
- * allowance for the whole request, sized from what a turn has actually
- * cost here, plus some for each further part of a chain; when it is spent
- * the model is not asked again and the request ends on what it has.
+/* One model budget for the whole request, sized from what a turn has cost
+ * here, plus some per further step; when spent, the request ends on what it
+ * has.
  */
 function askModelBudgetMs(instruction) {
   const parts = Math.max(1, splitIntoSteps(String(instruction || "")).length);
@@ -6850,14 +5327,8 @@ function turnBudgetMs() {
   return turnBudgetFor((modelStatusCache.value && modelStatusCache.value.model) || WC_DEFAULT_MODEL);
 }
 
-/* The lists a question is about, read out with their options; and, for a
- * "what can be chosen" question that one list answers, that answer.
- *
- * "What radar products can be displayed here" lives in a dropdown the
- * page's prose never spells out. Handed the list, a 3B still answered with
- * the page title one run in two; the page answers it itself, with or
- * without a model. The best-matching list wins where the others are
- * subsets of it, far smaller, or named by fewer of the question's words.
+/* The lists a question is about, read out with their options, and the answer
+ * when one list answers "what can be chosen". The best-matching list wins.
  */
 const WHAT_CAN = /^\s*(?:what|which)\b[^?]{0,60}?\b(?:can\s+(?:be|i|you|we|one)\b|are\s+(?:available|offered|listed|there|possible|supported|provided)|is\s+available|options?|choices?|(?:are|is)\s+(?:in|under|inside|within|behind)\b)/i;
 function listChoicesFor(goal, pool) {
@@ -6865,8 +5336,7 @@ function listChoicesFor(goal, pool) {
   const stem = (w) => w.replace(/(?:ies|es|s)$/, "");
   const lines = [];
   const listed = [];
-  // A menu whose items the reader looked inside is a list too: "what can I
-  // look at under public services" is Public Services' items, read out.
+  // A menu the reader looked inside is a list too.
   const menus = new Map();
   for (const c of pool) {
     if (!c.remembered || !c.revealedByLabel || !String(c.label || "").trim()) continue;
@@ -6884,10 +5354,8 @@ function listChoicesFor(goal, pool) {
     lines.push(`${String(c.label).slice(0, 40)}: ${opts.slice(0, 12).join(", ")}${opts.length > 12 ? `, and ${opts.length - 12} more` : ""}`);
     listed.push({ line: lines[lines.length - 1], hits, opts, hidden: !!c.hidden });
   }
-  // A name the question asks after, among a list's options: "is there a fire
-  // called Moonshine" is answered by "2026 Moonshine Fire - WYWYS" in the
-  // incident list, which the page's prose never repeats. Only a word that
-  // picks out a few options - "fire" is in hundreds of them.
+  // A name asked after among a list's options ("a fire called Moonshine"), only
+  // for a word that picks out a few options.
   for (const c of pool) {
     if (c.fromMenu || (c.options || []).length < 2 || lines.length >= 6 || lines.some((l) => l.startsWith(`${String(c.label).slice(0, 40)}:`))) continue;
     const opts = c.options.filter((o) => !placeholderOption(o)).map((o) => String(o.text || o.value).trim()).filter(Boolean);
@@ -6918,21 +5386,13 @@ function listChoicesFor(goal, pool) {
   return { lines, direct };
 }
 
-/* The controls nearest a request: by its words on their names, their other
- * names and their options. Twenty lines is a prompt a 3B reads in seconds;
- * the whole page is a prompt it reads in a minute.
+/* The controls nearest a request, by words on their names, other names and
+ * options: twenty lines rather than the whole page.
  */
-// A request about the map's view, the only kind a map library's own buttons
-// answer. "put the flood maps on the map" planned Google's camera controls,
-// rotate buttons and scale bar, and opened its keyboard-shortcuts dialog
-// over the page for every request after it.
+// Only a request about the map's view gets a map library's own buttons.
 const ABOUT_THE_MAP_VIEW = /\b(?:zoom|rotate|tilt|pan|camera|full\s*screen|fullscreen|scale|keyboard|shortcuts?|street\s*view|satellite|terrain|compass|north|map\s+type|move\s+(?:the\s+)?map|re-?cent(?:er|re))\b/i;
-// Verbs that are also what a control is called: "zoom in on the map" is the
-// Zoom in button and "search the site" is Open Search Bar, yet with every
-// verb dropped neither request had a word left that reached its control,
-// and both fell off the list every model chooses from. Weighted above a
-// shared noun, since it names the action itself: on a page of thirty "Map
-// layer" links, "map" ties them all with Zoom in and page order cut it.
+// Verbs that are also control names ("zoom", "search"), weighted above a
+// shared noun.
 const NAMING_VERB = /^(?:zoom|search|download|sort|group|reset|clear|apply|find)$/;
 const GOES_SOMEWHERE = /\b(?:go|open|visit|navigate|take\s+me|follow|link|page|jump|switch\s+to)\b/i;
 function shortlistFor(goal, controls, max = 20) {
@@ -6942,9 +5402,8 @@ function shortlistFor(goal, controls, max = 20) {
   const words = all.filter((w) => !CONTROL_VERB.test(w));
   const verbs = all.filter((w) => NAMING_VERB.test(w));
   const typing = carriesAValue(goal);
-  // The map's own buttons are left out unless the request is about the view,
-  // or names one whole: "turn on the hydro layer" is the map's Hydro switch,
-  // while "map" alone does not bring back Map camera controls.
+  // The map library's own buttons only for a request about the view, or one
+  // that names a button whole.
   if (!ABOUT_THE_MAP_VIEW.test(String(goal || ""))) {
     const named = (c) => { const own = meaningfulWords(String(c.label || "")); return own.length > 0 && own.every((lw) => words.some((w) => wordMatchesText(w, lw) === "exact")); };
     controls = controls.filter((c) => !c.mapChrome || named(c));
@@ -6954,95 +5413,66 @@ function shortlistFor(goal, controls, max = 20) {
     let n = 0;
     for (const w of words) { const h = wordMatchesText(w, label); if (h === "exact") n += 2; else if (h) n += 1; }
     for (const w of verbs) if (wordMatchesText(w, label) === "exact") n += 3;
-    // A value to type goes in a box: "type 60601 into the forecast box" is
-    // the ZIP field, which shares one word with the request and lost its
-    // place on the list to a dozen Forecast links sharing the same one.
+    // A value to type goes in a box.
     if (typing && takesTyping(c)) n += 1;
     if (!n && alsoCalled(c.label, c).some((a) => words.some((w) => wordMatchesText(w, a)))) n += 1;
-    // A language's link wears that language's own name. "Open the map in
-    // Spanish" shares no word with "En Español", and the page's twenty Map
-    // links filled the list without it - so the language named counts as
-    // the link named whole.
+    // A language's link wears its own name ("En Español" for Spanish).
     if (languagesAsked.length && languageNamesFor(c.label, languagesAsked).length) n += 5;
     const opts = c.options || [];
     if (opts.length && words.some((w) => opts.some((o) => wordMatchesText(w, String(o.text || o.value || "").toLowerCase()) === "exact"))) n += 3;
     if (c.hidden) n -= 0.5;
-    // Named whole beats named in part. CDEC's menu carries "Daily Data
-    // Single Station - Daily data query" and "Hourly Stations - Hourly Active
-    // Stations, updated daily", and each shared two words with "find daily
-    // stations..." - so the menu filled the list and the form's own Daily
-    // radio, one word and all of it asked for, was not on it.
+    // Named whole beats named in part.
     const own = meaningfulWords(label);
     if (n > 0 && own.length && own.length <= 4 && own.every((lw) => all.some((w) => wordMatchesText(w, lw) === "exact"))) n += 3;
-    // And a link to another page is where the request goes only when it
-    // asks to go somewhere.
+    // A link to another page only when the request asks to go somewhere.
     if (n > 0 && navigatesAway(c) && !GOES_SOMEWHERE.test(String(goal || ""))) n -= 1;
     return { c, i, n };
   });
   const top = scored.filter((x) => x.n > 0).sort((a, b) => b.n - a.n || a.i - b.i).slice(0, max);
-  // Padded where the words catch little - with the page's form, not its
-  // navigation. Page order starts with the menu bar, and a 3B shown "Home"
-  // first pressed it for four different requests about a form below it.
-  // A link that leaves the page is offered only when the request's words
-  // reach it.
+  // Padded with the page's form, not its navigation; a link leaving the page
+  // only when the request's words reach it.
   const leaves = (c) => !!(c.goesTo && !/^#/.test(String(c.goesTo)));
   for (const x of scored) { if (top.length >= max) break; if (!top.includes(x) && !x.c.hidden && !leaves(x.c)) top.push(x); }
   return top.sort((a, b) => a.i - b.i).map((x) => x.c);
 }
 
-/* One model call for the whole request, then the page does and checks each
- * step. A step's control is found again before it runs - by selector, then
- * by name - because the steps before it may have redrawn the page. Returns
- * null where the model planned nothing, so the caller's other paths get
- * their turn; a plan that ran, even to no visible effect, is the answer.
+/* One model call plans the whole request; the page then runs and checks each
+ * step, finding each control again (by selector, then name) since earlier
+ * steps may have redrawn the page. Null where nothing was planned.
  */
-/* A link that leaves the page is pressed only when the request asks to go
- * somewhere and names where. An 8B planning "turn on the flood map set,
- * choose cedar rapids" pressed "Open this area in Google Maps (opens in a
- * new tab)", because the request said map.
+/* A link leaving the page is pressed only when the request asks to go
+ * somewhere and names where.
  */
-// A link to another site or a new tab is pressed only when the request asks
-// to go there and names it. Links within the site are the model's call: "how
-// much rain has already fallen" is rightly Past Precipitation Estimates, with
-// no word in common.
+// That is, another site or a new tab; links within the site are the model's
+// call.
 function leavesThePage(c) {
   return !!c.elsewhere || /\bopens?\s+in\s+(?:a\s+)?new\s+(?:tab|window)\b/i.test(String(c.label || ""));
 }
 function askedToLeaveFor(goal, c) {
   const want = meaningfulWords(goal).filter((w) => !CONTROL_VERB.test(w));
-  // Less the suffix a page adds: "RADAR (opens in a new tab)" is named
-  // whole by "the radar". And a language's link wears that language's own
-  // name - 한국어 has no Latin word to match, and is named by "Korean".
+  // Without a page's "(opens in a new tab)" suffix, and with a language link
+  // named by the language.
   const label = String(c.label || "").replace(/\s*\([^()]*\)\s*$/, "");
   const names = [...meaningfulWords(label), ...languageNamesFor(label)];
   if (GOES_SOMEWHERE.test(goal) && names.some((w) => want.includes(w))) return true;
-  // Asking to see a link named whole is asking to go there: "show the
-  // national radar" is weather.gov's RADAR, a link to the radar site, and
-  // was refused for not saying "go".
+  // Asking to see a link named whole is asking to go there.
   return /\b(?:show|see|view|display|bring\s+up|pull\s+up)\b/i.test(goal)
     && names.length > 0 && names.every((w) => want.includes(w));
 }
 
-// A control that undoes things is pressed only when the request asks for
-// that. Asked to "pick the first time listed", a 3B pressed RadarViz's
-// "Reset all filters and selections" and wiped the radar and dates the
-// steps before it had set.
+// A control that undoes things (reset, clear, delete...) only when asked.
 const UNDOES = /\b(?:reset|clear|delete|remove|erase|discard|cancel|log\s*out|sign\s*out)\b/i;
-// Asking for everything gone is asking to clear, in whatever words: "take
-// every layer off the map" was refused Clear Layers on the National Water
-// Dashboard for not saying "clear".
+// "take every layer off" asks to clear, without the word.
 const ASKS_TO_CLEAR = /\b(?:get\s+rid\s+of|start\s+(?:over|again)|wipe)\b|\b(?:all|every|everything)\b[^.?!]{0,40}\b(?:off|away|gone|hidden)\b|\b(?:turn|switch|take|hide|uncheck|untick|disable)\s+(?:off\s+|away\s+)?(?:all|every|everything)\b/i;
 function undoesUnasked(goal, c) { return UNDOES.test(String(c.label || "")) && !UNDOES.test(goal) && !ASKS_TO_CLEAR.test(goal); }
-// A link to another page of the same site - a path, or an app's #/route.
-// "#section" and tabs stay on the page.
+// A link to another page of the site (a path or a #/route); #section stays.
 function navigatesAway(c) {
   if (c.samePage) return false;
   const to = String(c.goesTo || "");
   return !!to && !/^javascript:/i.test(to) && !/^#(?![!/])/.test(to);
 }
-// Whether a request names anything of a control, by word or by meaning,
-// through its label or the value a step would give it.
-// A close button's name in words: "×" is close.
+// Whether a request names anything of a control, by word or meaning. A close
+// glyph (×) is "close".
 const CLOSE_GLYPH = /^\s*(?:[\u00d7\u2715\u2716\u2717xX]|close|dismiss)\s*$/i;
 const spokenLabel = (c) => (CLOSE_GLYPH.test(String(c.label || "")) ? "close" : String(c.label || ""));
 function namesNothingOf(goal, c, value) {
@@ -7055,17 +5485,14 @@ function namesNothingOf(goal, c, value) {
 // The placeholders in the plan prompt's examples, copied instead of filled in.
 const PLACEHOLDER = /^\s*(?:OPTION|TEXT|WORDS|NAME|VALUE)\s*$/;
 
-/* The control a request names completely, among some controls: every word
- * of its name is in the request. "Show the buildings layer" names Buildings.
- * The most complete name, and one name only - a row and the link inside it
- * are one thing, the link.
+/* The control a request names completely: every word of its name is in the
+ * request. The most complete name, and only one.
  */
 // Words that say what kind of thing, not which: "the buildings layer".
 const KIND_WORDS = new Set(["layer", "layers", "section", "sections", "panel", "tab", "page", "item", "option", "list", "overlay", "button", "link", "menu", "data", "map", "view", "step", "steps"]);
 function wholeNamedAmong(goal, controls) {
   const g = String(goal).toLowerCase();
-  // A condition or a puzzle is not a name: "if the legend is hidden then
-  // show it", "the layer with the longest name".
+  // A condition or a puzzle is not a name.
   if (IS_CONDITIONAL.test(String(goal))) return null;
   const hits = [];
   for (const c of controls || []) {
@@ -7088,14 +5515,9 @@ function wholeNamedAmong(goal, controls) {
   if (leftover.length) return null;
   return top.find((c) => /^(?:a|link|button|checkbox|radio|switch|menuitem|tab|option)$/.test(String(c.kind || c.type || "").toLowerCase())) || top[0];
 }
-/* What a press revealed, and the one thing in it the request names.
- *
- * Tulane's City-FIDAP keeps every layer inside a sidebar section that is not
- * on the page until it opens. "Show the buildings layer" opened
- * Infrastructure - right - and stopped there, Buildings now showing and never
- * pressed: the plan was made before it existed. Only a press that stayed on
- * the page and revealed a handful of controls, and only a control named
- * completely; a whole new page is not a revealed section.
+/* What a press revealed, and the one thing in it the request names: a
+ * sidebar section that opens onto the layer asked for. Only a press that
+ * stayed on the page and revealed a handful of controls.
  */
 const controlKey = (c) => `${String(c.kind || "")}|${String(c.label || "").toLowerCase().trim()}`;
 async function pressRevealedNamed(routeGlobal, goal, before, already = new Set()) {
@@ -7114,49 +5536,35 @@ async function pressRevealedNamed(routeGlobal, goal, before, already = new Set()
   return { appeared: appeared.length, pressed: hit, ran };
 }
 
-/* The model decides, from the page's controls, by choosing one.
- *
- * The design this project began with: read the page's controls, hand them
- * to a model, and let it pick. Asked to write a plan, a 3B copied
- * placeholders, invented steps and spent seconds a decision writing JSON.
- * Asked to choose - a lettered list, an answer held to one letter - it
- * cannot name a control that is not there, and the probability it gives
- * its letter says how sure it is. A choice it is unsure of is handed back
- * to the rest of the agent rather than acted on.
- *
- * Switched on with "decide choice", off with "decide plan".
+/* Choice mode: the model picks one control from a lettered list, answering
+ * with one letter. It cannot name a control that is not there, and the
+ * letter's probability says how sure it is; an unsure choice is handed back.
+ * "decide choice" / "decide plan" switch modes.
  */
 const CHOICE_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXY".split("");
-/* A step that carries a value to type or set - "set the state to colorado",
- * "type denver", "search for folsom", "from 1991 to 2020" - is the rest of
- * the agent's: a value is not one of a list of letters. Choice takes the
- * steps that are only a matter of which control.
+/* A step carrying a value to type or set goes to the rest of the agent;
+ * choice only picks which control.
  */
 function carriesAValue(part) {
   const t = String(part || "");
   if (/^\s*(?:please\s+)?(?:type|enter|fill(?:\s+in)?|write|input)\b/i.test(t)) return true;
-  // "Put" is typing only into something: "put 20001 in the zip box" is, and
-  // "put the flood maps on the map" - a layer to show - is not.
+  // "put" is typing only into something ("put 20001 in the zip box").
   if (/^\s*(?:please\s+)?put\b.*\b(?:in|into)\s+\S/i.test(t)) return true;
   if (SEARCH_CLAUSE.test(t) || RANGE_IN.test(t)) return true;
   const m = t.match(SET_TO);
   return !!(m && listWords(m[1]).filter((w) => !CONTROL_VERB.test(w) && !verbFamily(w)).length && listWords(m[2]).length);
 }
-// A control that takes typing, whatever it calls itself: a box, or a
-// searchable dropdown that is typed into to filter its list.
+// Takes typing: a text box or a searchable dropdown.
 function takesTyping(c) {
   const kind = String(c.type || c.kind || "").toLowerCase();
   return TEXT_INPUT_KINDS.has(kind) || ((/^(?:combobox|listbox|input)$/.test(kind) || /\binput box\b/i.test(String(c.label || ""))) && !(c.options || []).length);
 }
 const CHOICE_SURE = 0.4;
-// Choice is the default: the page's controls to the model, and the model
-// picks. "decide plan" brings back the planner with the page's rules first.
+// Choice is the default; "decide plan" brings back the planner.
 async function decisionMode() {
   return chrome.storage.local.get("decisionMode").then((g) => g.decisionMode || "choice").catch(() => "choice");
 }
-// Parts of a page, not things to press. City-FIDAP's Google map is a
-// region called "Map", and offered as a button it was chosen at 100% for
-// "put the flood maps on the map" and "show where the power plants are".
+// Page regions are not things to press.
 const NOT_A_PRESS = /^(?:region|main|application|document|group|presentation|figure|article|section|navigation|banner|contentinfo|complementary|canvas|img|image)$/;
 function choiceLine(c) {
   const kind = String(c.type || c.kind || "").toLowerCase();
@@ -7165,16 +5573,12 @@ function choiceLine(c) {
     : LIST_TYPE.test(kind) || (c.options || []).length ? "list"
     : TEXT_INPUT_KINDS.has(kind) ? "text box"
     : kind === "tab" ? "tab"
-    // A closed menu says so: the layers under City-FIDAP's "Weather &
-    // Environment" are not on the page until it opens, and the model,
-    // seeing only the heading, did not know anything was behind it.
+    // A closed menu says so.
     : c.opensPanel && !c.expanded ? "menu, closed - opens more choices"
     : kind === "a" || kind === "link" ? (c.goesTo && navigatesAway(c) ? "link to another page" : "link")
     : "button";
   const where = c.section ? `, in ${String(c.section).slice(0, 30)}` : c.hidden && c.revealedByLabel ? `, behind ${String(c.revealedByLabel).slice(0, 30)}` : "";
-  // A bare arrow or sign says nothing to a model reading a list: "-" and
-  // "+" beside a date on NOHRSC were the back and forward steps, and "go
-  // back one day" could not be matched to either.
+  // A bare arrow or sign is described ("steps back / previous").
   const bare = String(c.label || "").trim();
   const step = /^(?:-|\u2212|\u2013|<|\u2039|\u00ab|\u25c0|\u2190|<<)$/.test(bare) ? ", steps back / previous"
     : /^(?:\+|>|\u203a|\u00bb|\u25b6|\u2192|>>)$/.test(bare) ? ", steps forward / next" : "";
@@ -7195,8 +5599,7 @@ async function askChoice(goal, lines, question, zMeans) {
   const asked = await askModelForStep({ mode: "choice", prompt, schema, logprobs: true, maxTokens: 16 });
   if (!asked || !asked.ok || !asked.step) return { error: (asked && asked.error) || "no answer", cost: asked && asked.cost };
   const written = String(asked.step.choice || "").trim().toUpperCase();
-  // The distribution at the step that wrote the letter, read at temperature
-  // 1: the most likely allowed letter is the choice, whatever was sampled.
+  // The most likely allowed letter at temperature 1, whatever was sampled.
   const asLetter = (t) => { const m = String(t || "").match(/^[\s"']*([A-Z])[\s"']*$/); return m ? m[1] : null; };
   const at = (asked.logprobs || []).find((t) => asLetter(t.token));
   const dist = at ? [{ letter: asLetter(at.token), p: Math.exp(at.logprob) }, ...(at.top || []).map((x) => ({ letter: asLetter(x.token), p: Math.exp(x.logprob) }))]
@@ -7217,9 +5620,7 @@ async function chooseAndAct(routeGlobal, goal, { rounds = 3 } = {}) {
   let cost = null;
   const pct = (p) => (p == null ? "?" : `${Math.round(p * 100)}%`);
   const wantsOff = /\b(?:uncheck|untick|turn\s+off|switch\s+off|disable|deselect|hide)\b/i.test(goal);
-  // After a way in opened, the next choice is among what it revealed, not the
-  // whole page again: asked once more over everything, a 3B that had opened
-  // Data Access went on to open Documentation and External Resources.
+  // After a way in opened, choose among what it revealed.
   let revealedKeys = null;
   for (let round = 0; round < rounds; round++) {
     const inv = await invokeOnActiveTab("inventory", [{ includeHidden: true }]).catch(() => null);
@@ -7238,8 +5639,7 @@ async function chooseAndAct(routeGlobal, goal, { rounds = 3 } = {}) {
       round === 0 ? "none of these" : "nothing more - the request is done");
     calls++;
     if (asked.cost) cost = asked.cost;
-    // No usable choice at the first step hands the request back, as an unsure
-    // one does; later, it ends the run with what was done.
+    // No usable first choice hands the request back; later, the run ends.
     if (asked.error) {
       if (round === 0) return null;
       history.push({ did: "asked the model to choose", ok: false, changed: false, outcome: `no usable choice: ${String(asked.error).slice(0, 60)}` });
@@ -7303,20 +5703,16 @@ async function chooseAndAct(routeGlobal, goal, { rounds = 3 } = {}) {
         : `chosen by the model, ${pct(asked.p)} sure${picked ? `; option ${pct(picked.p)} sure` : ""}${asked.runnersUp.length ? ` (next: ${asked.runnersUp.map((x) => `${String((offered[CHOICE_LETTERS.indexOf(x.letter)] || {}).label || x.letter).slice(0, 24)} ${pct(x.p)}`).join(", ")})` : ""}`,
     });
     if (!ran || ran.ok === false) break;
-    // Another choice only where the press put new controls on the page -
-    // a section opened, a list drawn. Otherwise the request was one press.
+    // Another choice only where the press put new controls on the page.
     forgetInventory();
     const after = await invokeOnActiveTab("inventory", [{}]).catch(() => null);
     const was = new Set(before);
     const newly = ((after && after.ok && after.result && after.result.controls) || []).filter((c) => !c.hidden && !was.has(controlKey(c)));
     const appeared = newly.length;
-    // Only a way in asks again - a section or menu that opened onto what was
-    // asked. A tab, a button, a switch is the request carried out, and asked
-    // again a 3B went on pressing whatever the press had revealed.
+    // Only a way in (a section or menu) asks again; anything else is the request
+    // carried out.
     if (!appeared || call.name !== "pageClick" || !target.opensPanel) break;
-    // And a menu the request names whole is the request too: "open the
-    // environmental topics menu" opened it, and asked again a 4B went on to
-    // the menu's A-Z Topic Index and left the page.
+    // A menu the request names whole is the request too.
     if (wholeNamedAmong(goal, [target]) === target && splitIntoSteps(goal).length < 2) break;
     revealedKeys = new Set(newly.map(controlKey));
   }
@@ -7339,14 +5735,9 @@ function choiceCard(routeGlobal, goal, out, model) {
 }
 
 /* Sections first, where the page has closed ones and the request names
- * nothing showing. City-FIDAP's layers are all inside chevron sections, and
- * a 3B planning over the closed sidebar pressed the intro dialog's body and
- * "selected" section headers - while the page's own look through the
- * sections, one at a time, reached the layer. Only what that look finishes;
- * anything else goes on to the model as before.
+ * nothing showing: the page looks through them one at a time.
  */
-// A step's row in words where its control has a state to name: "now on",
-// "already off". "Changed" said nothing about which way a layer went.
+// A step's row says the state it left ("now on", "already off").
 function pressedValue(st) {
   const named = /^(?:on|off|open|shut)$/;
   if (st.alreadySo && named.test(String(st.now))) return `already ${st.now}`;
@@ -7354,8 +5745,7 @@ function pressedValue(st) {
   return null;
 }
 
-// The card for a request reached by trying the page's controls in turn.
-// Each caller says first how it came to be trying.
+// The card for a request reached by trying controls in turn.
 function pursuedReply(chased, leads, source) {
   const acted = chased.steps.filter((st) => !/^(?:opened|closed)$/.test(st.did));
   const last = acted[acted.length - 1] || {};
@@ -7414,13 +5804,8 @@ async function sectionsFirst(routeGlobal, wanted) {
 async function planWithModel(routeGlobal, goal, { maxSteps = null } = {}) {
   const inv = await invokeOnActiveTab("inventory", [{ includeHidden: true }]).catch(() => null);
   if (!inv || !inv.ok || !inv.result) return null;
-  // Every model is shown the same list. A larger one used to be shown forty
-  // controls and sixteen options each where a 3B or 4B saw twenty and eight,
-  // so an 8B chose among twice the look-alikes and lost to the smaller ones
-  // on the same request. The control a request needs is on the twenty in 242
-  // of the bench's 244 steps and on the forty in 243, so the longer list was
-  // buying almost nothing but distractors; and the size was read from a
-  // cached status that could still name the model loaded before a switch.
+  // Every model sees the same list size: the needed control is in the top
+  // twenty for 242 of the bench's 244 steps.
   const LIST = 20, OPTIONS = 8;
   let shortlist = shortlistFor(goal, controlsForModel(inv.result, { max: WHOLE_PAGE }).filter((c) => String(c.label || "").length <= 100), LIST);
   if (!shortlist.length) return null;
@@ -7431,15 +5816,13 @@ async function planWithModel(routeGlobal, goal, { maxSteps = null } = {}) {
   const history = [];
   const done = new Set();
   const multiTouched = new Set();
-  // Two plans at most: the second only where the first evidently left part
-  // of the request out - fewer steps than the sentence has parts, or a step
-  // that failed - and told what has been done, so it plans the remainder.
+  // At most two plans; the second only when the first left part of the request
+  // out, told what is done.
   const evident = splitIntoSteps(goal).length;
   // The bound holds over both plans together, not each.
   let budget = maxSteps || Math.min(12, evident * 3 + 1);
   let calls = 0;
-  // A press that revealed controls the plan could not have seen, none of
-  // them named: worth a second plan over the page as it now is.
+  // A press that revealed controls, none of them named, earns a second plan.
   let revealedOnly = false;
   const pressedKeys = new Set();
   let cost = null;
@@ -7447,11 +5830,9 @@ async function planWithModel(routeGlobal, goal, { maxSteps = null } = {}) {
   for (let round = 0; round < rounds; round++) {
   const changedBefore = history.filter((h) => h.ok && h.changed && !h.skipped).length;
   if (round) {
-    // The bound is on what was done, not on what was refused: a first plan
-    // padded with steps left alone had spent the budget the second needed.
+    // The bound counts what was done, not what was refused.
     budget = Math.max(budget, (maxSteps || Math.min(12, evident * 3 + 1)) - history.filter((h) => h.ok && !h.skipped).length);
-    // What the first plan revealed is on the list now: a scenario list that
-    // appears once its layer is on was not there to be chosen the first time.
+    // The second plan sees what the first revealed.
     const again = await invokeOnActiveTab("inventory", [{ includeHidden: true }]).catch(() => null);
     if (again && again.ok && again.result) {
       shortlist = shortlistFor(goal, controlsForModel(again.result, { max: WHOLE_PAGE }).filter((c) => String(c.label || "").length <= 100), LIST);
@@ -7465,27 +5846,17 @@ async function planWithModel(routeGlobal, goal, { maxSteps = null } = {}) {
   debugLog(`[plan] "${goal}": ${steps.length} step(s) over ${shortlist.length} controls in ${asked && asked.ms ? asked.ms : Date.now() - began}ms${round ? " (second plan)" : ""}${asked && asked.error ? ` - ${asked.error}` : ""}`);
   if (globalThis.__wcTrace) debugLog(`[plan] steps: ${JSON.stringify(steps).slice(0, 600)}`);
   if (!steps.length) break;
-  // A plan no longer than the request: a 3B answered a two-part request with
-  // fifteen steps. Three a part and one to confirm is room for every real
-  // step and a bound on an invented one.
-  // Where the plan includes the control the request names completely, it
-  // needs nothing the request does not name: "open the station list" was
-  // planned as Skip Navigation, a placeholder, Go and Station List.
+  // A plan no longer than the request (three steps a part, plus one). Where it
+  // includes the control the request names completely, it needs nothing else.
   const namesWhole = steps.some((st) => { const c = shortlist[names.indexOf(flat(st.name))]; return c && wholeNamedAmong(goal, [c]) === c; });
-  // Acted on once in a plan is enough, unless the request asks again: "turn
-  // off show text" switched it off, then pressed it again.
+  // One press per control per plan, unless the request asks again.
   const actedThisPlan = new Set();
   const repeatAsked = /\b(?:twice|again|two\s+times|\d+\s+times)\b/i.test(goal);
   const goalWordsP = meaningfulWords(goal);
   const wantsOpenP = /^(?:please\s+)?(?:show|open|expand|display|turn\s+on|enable|reveal|view)\b/i.test(goal);
   const wantsShutP = /^(?:please\s+)?(?:hide|close|collapse|turn\s+off|disable|dismiss)\b/i.test(goal);
-  // Something the request names is in view - by its name, or as an option
-  // of a list. Then opening a menu or section it names nothing of is not a
-  // way in to it: "select ozone for 2024 in Iowa" was planned as the
-  // header's Environmental Topics and Laws & Regulations menus, then the
-  // list. Only openers: a list or a button the request has no word for is
-  // still the model's call - "the last month of rain" is 30-Day
-  // Precipitation.
+  // When something the request names is in view, opening an unrelated menu is
+  // not a way in to it. Only openers; other controls stay the model's call.
   const namedInView = shortlist.some((c) => !c.hidden && !c.disabled && (!namesNothingOf(goal, c, null)
     || (c.options || []).some((o) => goalWordsP.some((w) => w.length > 1 && wordMatchesText(w, String(o.text || o.value || "").toLowerCase()) === "exact"))));
   for (const st of steps) {
@@ -7500,26 +5871,18 @@ async function planWithModel(routeGlobal, goal, { maxSteps = null } = {}) {
     if (done.has(key)) continue;
     done.add(key);
     if (act === "search") {
-      // Only when the request asks to search. "Set the dataset to global
-      // summary of the month" was typed into the site's search box and the
-      // page left for a results page nobody wanted.
+      // A search only when the request asks to search.
       if (!/\b(?:search|look\s*up|find|query|lookup)\b/i.test(goal)) { history.push({ did: `search "${String(st.value || "").slice(0, 40)}"`, ok: false, changed: false, outcome: "the request did not ask to search" }); continue; }
       const searched = await searchClause(routeGlobal, `search for ${String(st.value || "").trim()}`).catch(() => null);
       history.push({ did: `search "${String(st.value || "").slice(0, 40)}"`, ok: !!searched, changed: !!searched,
         outcome: searched ? "searched" : "no search box for that here" });
       continue;
     }
-    // Of controls sharing the name, one that stays on the page: the model's
-    // "Fire and Smoke Map" found the link to another site before the switch.
+    // Of controls sharing a name, one that stays on the page.
     const sameName = shortlist.filter((c, i) => names[i] === flat(st.name));
     let planned = (sameName.length > 1 ? (sameName.find((c) => !c.elsewhere && !leavesThePage(c)) || sameName[0]) : sameName[0])
       || shortlist[Number(st.n)] || null;
-    // The fuller name the request says in full: "show the permitted
-    // dischargers" was planned as Dischargers, "expand all the waterbodies"
-    // as All - each the part of a name the request gave whole.
-    // Its small words count where the request says them too: "then get the
-    // data" was planned as the site's Data link, and Get Data - the button
-    // beside the form - was not fuller by meaningful words alone.
+    // The fuller name the request says in full, small words included.
     if (planned && act === "click") {
       const rawWords = (t) => flat(t).split(" ").filter(Boolean);
       const goalRaw = new Set(rawWords(goal));
@@ -7533,14 +5896,12 @@ async function planWithModel(routeGlobal, goal, { maxSteps = null } = {}) {
         });
       if (ownW.length && fuller.length && new Set(fuller.map((c) => flat(c.label))).size === 1) planned = fuller[0];
     }
-    // The page's own repairs: a value that is an option of exactly one list
-    // belongs to that list whatever name came with it, and a check on
-    // something that is not a box is a press.
+    // Repairs: a value that is an option of exactly one list goes to that list;
+    // a check on something that is not a box is a press.
     if (act === "select" && !(planned && (planned.options || []).some((o) => flat(o.text || o.value) === flat(st.value)))) {
       const h = listsHolding(st.value); if (h.length === 1) planned = h[0];
     }
-    // "Select Cedar Rapids" on something that is not a list: the value is a
-    // box or a button of its own, named exactly that.
+    // "Select X" on something that is not a list: the control named X.
     if (act === "select" && st.value && !(planned && (planned.options || []).length) && !listsHolding(st.value).length) {
       const base = (l) => flat(String(l || "").replace(/\s*\([^)]*\)\s*$/, ""));
       const own = shortlist.filter((c) => !c.hidden && base(c.label) === flat(st.value)
@@ -7558,13 +5919,11 @@ async function planWithModel(routeGlobal, goal, { maxSteps = null } = {}) {
         outcome: "it would undo what was set, and the request did not ask for that" });
       continue;
     }
-    // The opposite of the request: "open the glossary" was planned as
-    // Glossary and then Close glossary.
+    // Not the opposite of the request ("open the glossary" is not Close glossary).
     {
       const l = String(target.label || "").toLowerCase().trim();
       const rest = meaningfulWords(l.replace(/^(?:close|hide|collapse|dismiss|show|open|expand|reveal)\s+/, ""));
-      // A name, not a verb, where the request says it whole: "turn off show
-      // text" is about the switch called Show Text.
+      // Unless the request says the name whole ("turn off show text").
       const namedWhole = ` ${flat(goal)} `.includes(` ${flat(l)} `);
       const opposite = !namedWhole && ((wantsOpenP && /^(?:close|hide|collapse|dismiss)\b/.test(l)) || (wantsShutP && /^(?:show|open|expand|reveal)\b/.test(l)))
         && rest.length && rest.every((x) => goalWordsP.includes(x));
@@ -7586,24 +5945,13 @@ async function planWithModel(routeGlobal, goal, { maxSteps = null } = {}) {
         outcome: "left alone - it leaves this page, and the request did not ask to go there" });
       continue;
     }
-    // Padding. A 3B planned "search for hoover dam" as the search and then
-    // DAMS BASICS, HELP DESK and VERIFY - other pages of the same site that
-    // no word of the request names - and "open the legend" as the legend
-    // and three presses more. A link to elsewhere on the site is followed
-    // only when the request names something of it; anything else unnamed
-    // only until the request's parts are done.
-    // Ran, whether or not the page visibly moved: a legend opened in place
-    // can look like nothing changed.
-    // Opening a section is the way in, not the part asked for: "turn on
-    // flood maps" opened the wrong section, and the right one was then
-    // refused as padding.
+    // Padding: a link elsewhere on the site only when the request names something
+    // of it; anything else unnamed only until the request's parts are done. A
+    // step that ran counts as done even with no visible change. Opening a section
+    // is a way in, not padding.
     const doneSoFar = history.filter((h) => h.ok && !h.skipped && !h.door).length;
-    // Where the plan holds the control named completely, a step on anything
-    // not named completely is extra: "open the explore wqp sites menu" opened
-    // it and then followed two links inside it, each sharing "wqp".
-    // A value nobody said, once the parts asked for are done, is invented:
-    // "switch the fire layer to time based" did that, then set the timeline
-    // list to WEEK.
+    // With the named control in the plan, steps on anything not named completely
+    // are extra, and so is a value nobody said once the parts are done.
     const valueUnsaid = (act === "select" || act === "type") && st.value != null && String(st.value).trim()
       && !flat(String(st.value)).split(" ").filter((v) => v.length > 1).some((v) => goalWordsP.some((g) => wordMatchesText(v, g) || wordMatchesText(g, v)));
     if ((namesNothingOf(goal, target, st.value) && (navigatesAway(target) || doneSoFar >= evident
@@ -7622,9 +5970,7 @@ async function planWithModel(routeGlobal, goal, { maxSteps = null } = {}) {
       forgetInventory();
       continue;
     }
-    // Only words the request gave. "Show the air quality for the last 7
-    // days" was planned as typing 12345 into the ZIP box - a value nobody
-    // said, made up to fill the step.
+    // Only words the request gave are typed.
     if (act === "type" && st.value != null && String(st.value).trim()) {
       const said = meaningfulWords(String(st.value));
       if (said.length && !said.some((w) => goalWordsP.some((g) => wordMatchesText(w, g) || wordMatchesText(g, w)))) {
@@ -7633,16 +5979,13 @@ async function planWithModel(routeGlobal, goal, { maxSteps = null } = {}) {
         continue;
       }
     }
-    // A site's search box is typed into only when the request asks to
-    // search. "Define a custom base period from 1991 to 2020" went into
-    // "Search Monitoring Products" and left the page for its results.
+    // A site search box is typed into only when the request asks to search.
     if (act === "type" && /\bsearch\b/i.test(`${target.label || ""} ${target.type || ""}`) && !/\b(?:search|look\s*up|find|query|lookup)\b/i.test(goal)) {
       history.push({ did: `type "${String(target.label).slice(0, 40)}"`, ok: true, changed: false, skipped: true,
         outcome: "left alone - it is a search box, and the request did not ask to search" });
       continue;
     }
-    // On or off is the request's to say, not the model's: the same rule the
-    // per-step loop already keeps.
+    // On or off is the request's to say, not the model's.
     const call = act === "check"
       ? actionToCall("check", target, { ...st, on: !/\b(?:uncheck|untick|turn\s+off|switch\s+off|disable|deselect|remove|clear|hide)\b/i.test(goal) })
       : actionToCall(act, target, st);
@@ -7678,21 +6021,16 @@ async function planWithModel(routeGlobal, goal, { maxSteps = null } = {}) {
       }
     }
   }
-  // A step that ran on a control the request names, where the page showed
-  // no change this can see, is not a step left out. A second plan cannot
-  // repeat it - the same step twice is once - so all it could add was
-  // padding, and it cost a whole model call after the page had already
-  // done the thing: a legend opened in place, a layer drawn on a canvas.
+  // A step on a named control that showed no visible change is not a step left
+  // out; a second plan could only add padding.
   const short = history.filter((h) => h.ok && !h.skipped && !h.door && (h.changed || h.unseen)).length < evident;
-  // Values the request gave that no step used, now offered by a list: a
-  // form that fills Year once a pollutant is chosen, and the state list
-  // once a year is. The first plan could not choose what was not there.
+  // Values the request gave that a list now offers (a form that fills its next
+  // list once one is chosen).
   let leftListed = false;
   if (!(short || history.some((h) => !h.ok))) {
     const used = history.filter((h) => h.ok && !h.skipped).map((h) => h.did).join(" ").toLowerCase();
     const left = goalWordsP.filter((w) => !CONTROL_VERB.test(w) && !KIND_WORDS.has(w) && !wordMatchesText(w, used));
-    // Looked for while a list is still filling: the year list arrives from
-    // the server a moment after the pollutant is chosen.
+    // Waited for while a list fills from the server.
     for (const until = Date.now() + 6000; left.length && !leftListed && Date.now() < until;) {
       forgetInventory();
       const now = await invokeOnActiveTab("inventory", [{}]).catch(() => null);
@@ -7706,9 +6044,7 @@ async function planWithModel(routeGlobal, goal, { maxSteps = null } = {}) {
     }
   }
   if (!(short || leftListed || history.some((h) => !h.ok) || (revealedOnly && !history.some((h) => h.named)))) break;
-  // A list that fills as the one before it is set - pollutant, then year,
-  // then state - takes a plan a level. Another, while the plan before it set
-  // something and the request still has values a list now offers.
+  // A chain of dependent lists earns a plan per level, up to four.
   if (leftListed && round + 1 >= rounds && rounds < 4
       && history.filter((h) => h.ok && h.changed && !h.skipped).length > changedBefore) rounds++;
   revealedOnly = false;
@@ -7723,129 +6059,63 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
   const history = [];
   let observation = null;
   let note = null;
-  // A question the page turned out not to answer. Reading first is right -
-  // but "what is NIDIS" on a page that only links to the About page, or
-  // "how much rain has already fallen" on a map whose rainfall lives one
-  // click away, has its answer somewhere else, and a reader shown no
-  // controls can only report that it does not know. Once the page has said
-  // it cannot answer, the rest of the run is allowed to go and look.
+  // Once a reading says the page cannot answer, the run may go and look.
   let readFellThrough = false;
-  // Corrections issued. Every one of them costs a turn of a 3B model with no
-  // page progress to show for it, so there is a hard ceiling on how many
-  // times the loop will explain itself before reporting what it has.
-  // It used to use "note" itself as the flag - "have I said this already?" -
-  // but note is cleared on every valid action a few lines below, so the
-  // check for a control number out of range could never fire and a model
-  // picking control 99 every turn burned the entire run.
-  // One correction per malfunction, not two. The note is specific - "there
-  // is no control 99, choose between 0 and 44" - so a model that can act on
-  // it acts on it the first time, and a second explanation is a second
-  // multi-second turn buying the same chance again.
+  // Corrections cost a model turn, so one per run.
   let strikes = 0;
   const correct = (message) => { note = message; return ++strikes <= 1; };
-  // What it actually replied, kept. Every card that said "the local model
-  // planned nothing here" threw this away, so there was no way to tell a
-  // model that answered in prose from one that chose a control out of range
-  // from one that genuinely said it was finished - three different problems
-  // with three different answers, and all of them looked the same from
-  // outside. Which made "the model does not work" unarguable and
-  // undiagnosable at once.
+  // What the model actually replied, kept for the card.
   let lastSaid = null;
-  // Separate from the strikes above: repeating something that worked is not
-  // the model misbehaving, it is the model having finished a step, so it
-  // gets exactly one nudge towards the next one before the run ends.
-  //
-  // Only where there is plausibly a next one. The nudge costs a turn, and it
-  // buys nothing for "click 30 days", which is finished the moment 30 days
-  // is clicked - a two-part instruction was paying it twice over, six turns
-  // of a 3B model to do two clicks. A clause the splitter has already cut
-  // out is one clause by construction, so the caller says so outright.
+  // Repeating a step that worked gets one nudge toward the next, only where
+  // the request plausibly has a next part.
   const mayHaveMore = chain === null ? /,|\band\b|\bthen\b|\balso\b/i.test(goal) : chain;
   let nudged = false;
-  // One question before pressing something the request names no part of.
-  // "select alaska" pressed Skip to main content and then Select Ada County
-  // - each flagged on the card as named by nothing in the request, and each
-  // pressed regardless. The flag was a disclosure and not a brake, so a page
-  // ended up set to a county nobody asked for.
-  //
-  // A question, not a veto: a paraphrase legitimately lands on a control
-  // that shares no word with it, which is the model's whole advantage, so
-  // asking again and then doing as it says keeps that. It costs one turn,
-  // and only where the request names nothing of what is about to be pressed.
+  // One question before pressing something the request names no part of; the
+  // model's answer then stands.
   let queried = null;
-  // Choosers this run has already opened, so looking inside one is tried
-  // once and not forever.
+  // Choosers already opened, so looking inside one is tried once.
   const openedChoosers = new Set();
-  // Whether anything the request actually names has been done yet. A step
-  // can succeed without being the step that was asked for: "click view
-  // tabular data" clicked Related links, which is the disclosure holding
-  // that link, and the page did change - so the part was declared finished
-  // having never clicked the link. Opening the way to something is not the
-  // same as reaching it, and the difference is already known here, because
-  // the card has to report it.
+  // Whether anything the request names has been done; opening the way to
+  // something is not reaching it.
   const reachedIt = () => history.some((h) => (h.changed || h.satisfied) && !h.unrelated);
-  // Stopping early with something done is not a failure. Reporting ok:false
-  // sends the caller to the keyword scorer, which starts the instruction
-  // again from the top - so anything already acted on gets acted on twice.
+  // Stopping early with something done is not a failure (ok:false would make
+  // the caller redo it).
   const giveUp = (why) => {
     const moved = history.some((h) => h.changed);
     return { ok: moved, error: moved ? null : why, history, steps: history.length,
       gaveUp: why, said: lastSaid };
   };
-  // A wall-clock limit as well as a turn limit. Six turns of a 3B model over
-  // WebGPU, each with a page read, is comfortably a minute - and "still
-  // running" with no end and no sign of progress is worse than a partial
-  // answer. Whatever has been done by the deadline is reported as done.
-  // Sized against what a turn actually costs here. A flat forty-five
-  // seconds is under two turns at thirty seconds each, so the first reply
-  // that needed correcting - naming a control by the wording of the request
-  // rather than the page's - left no room to act on the correction, and the
-  // run ended "the model did not answer in time" having been given one
-  // chance to be right first time.
+  // A wall-clock limit as well as a turn limit, sized from what a turn costs
+  // here; what is done by then is reported.
   let deadline = deadlineAt
     || (Date.now() + Math.max(budgetMs, Math.round(lastTurnMs * 3) || 0));
-  // A step that changed the page earns the next one its time. The budget
-  // is sized for one or two decisions, and "select the survey program, the
-  // crops sector and the field crops group" is three: the first landed in
-  // eighty seconds on NASS (its lists reload after every choice) and the
-  // run stopped there, out of time, with two thirds of the request undone.
-  // Extended only on verified progress, by what a turn costs here, and
-  // never past three budgets - a run still has to end. A part of a chain
-  // keeps the deadline its chain gave it.
+  // A step that changed the page extends the deadline by a turn, never past
+  // three budgets. A chain's part keeps the chain's deadline.
   let endBy = Date.now() + budgetMs * 3;
   const earnedMore = () => {
     if (deadlineAt) return;
     deadline = Math.min(endBy, Math.max(deadline, Date.now() + Math.max(lastTurnMs * 1.5, 15000)));
   };
-  // The page's waiting is not the model's thinking: what a frozen page took
-  // goes back on the clock, up to ten minutes a request.
+  // Time spent waiting on a frozen page goes back on the clock, up to ten
+  // minutes.
   const pageCredit = pageWaitCredit();
   const repayPageWait = () => { const add = pageCredit(); if (add) { deadline += add; endBy += add; } };
-  // How long a turn actually took, reported rather than guessed at. "it took
-  // two or three minutes" is not something anyone can act on, and where the
-  // time goes - reading the page, the model deciding, carrying the action
-  // out - is not the same problem in each case.
+  // How long each part of a turn took, reported.
   const began = Date.now();
 
-  // Fixed for the run: the goal does not change between turns, and this was
-  // being recomputed on every one of them.
+  // Fixed for the run.
   const goalWords = meaningfulWords(goal)
     .filter((w) => !verbFamily(w) && !CONTROL_VERB.test(w) && w.length > 2);
 
   let lastInv = null;
   for (let step = 0; step < maxSteps; step++) {
     repayPageWait();
-    // Reading the page again is worth it when the page moved, and pure cost
-    // when it did not. On drought.gov an inventory is about half a second,
-    // so three turns spent a second and a half re-reading a page nothing had
-    // touched - time that is not the model thinking.
+    // The page is re-read only when it may have changed.
     if (Date.now() > deadline) {
       return { ok: true, answer: null, history, steps: history.length, ranOut: true,
         outOfTime: true, said: lastSaid };
     }
-    // Which turn, and what it just did. The panel showed "still running" and
-    // nothing else for the length of the whole run, so a minute of work was
-    // indistinguishable from a hang.
+    // Which turn, and what it just did, for the panel.
     const secs = Math.round((Date.now() - began) / 1000);
     tellPanel({
       type: "agentProgress",
@@ -7867,35 +6137,19 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
         history, said: lastSaid };
     }
     lastInv = inv;
-    // The whole page for ranking and for finding what the model named; the
-    // first hundred and twenty, as always, for everything else - the name
-    // shortcuts and the re-reads between steps cost four times as long over
-    // two hundred and thirty, and a chain that finished in fifty seconds ran
-    // out of time.
+    // The whole page for ranking and resolving names; the first OFFER_MAX for the
+    // rest, which is cheaper.
     const wide = controlsForModel(inv.result, { max: WHOLE_PAGE });
     let controls = wide.slice(0, OFFER_MAX);
 
-    // No room for a decision that costs what the last one cost, so this
-    // does not start one. Beginning a turn that cannot finish spends the
-    // time anyway and reports nothing for it.
+    // No time for another decision of the last one's cost: do not start one.
     if (lastTurnMs && history.length && deadline - Date.now() < lastTurnMs * 0.8) {
       return { ...giveUp("there was not time left for another decision"), outOfTime: true };
     }
-    // Raced against the run's own clock. The deadline was only checked
-    // between turns, while a single generation was allowed two minutes - so
-    // a forty-five second budget could take three times that and there was
-    // nothing in the loop that would stop it. A turn cannot outlast the
-    // request it belongs to.
-    // Narrowed by meaning, not by our opinion of the request. The model is
-    // given the dozen controls closest to what was asked, plus a line saying
-    // how many more there are and that "find" will look through them - so it
-    // can reject the whole shortlist, which is the difference between
-    // helping it choose and choosing for it.
-    //
-    // A floor, because a shortlist nothing scores well on is not a shortlist,
-    // it is a guess: if even the best match is weak the full list goes over
-    // as before. And only worth doing when there are enough controls for it
-    // to matter.
+    // Each turn races the run's own deadline. The model is given the controls
+    // closest to the request plus a line saying how many more there are and that
+    // "find" searches them, so it can reject the shortlist. Only with enough
+    // controls, and only if the best match is not weak.
     let offered = controls;
     let narrowedFrom = 0;
     if (controls.length > 18) {
@@ -7907,12 +6161,8 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
           narrowedFrom = wide.length;
         }
       }
-      // Meaning first, words second. Where the embedder cannot load - which
-      // on an eight gigabyte machine holding a 3B is every time - the
-      // choice is no longer "meaning or everything": everything means an
-      // eight hundred token prompt, and a live run measured that costing
-      // about nine seconds of prefill and a third of the decode rate on
-      // every single decision.
+      // Meaning first, then words: without an embedder, the whole list costs a long
+      // prompt on every decision.
       if (!narrowedFrom && controls.length > 30) {
         const byWord = rankByWords(goal, wide);
         if (byWord && byWord[0].score >= 3) {
@@ -7925,12 +6175,9 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
       }
     }
 
-    // Look-alikes folded. A radar picker lists 160 sites as buttons of one
-    // shape, and every decision carried all of them - 1,800 tokens a turn,
-    // thirty to a hundred seconds of prefill on an ordinary laptop, and a
-    // chain that timed out on its third step. A run of the same shape keeps
-    // the members that share a word with the request and two examples, with
-    // a count; the model can still name any of them, and "find" lists them.
+    // Look-alikes folded: a run of controls of one shape (160 radar sites) keeps
+    // the members sharing a word with the request and two examples, with a count.
+    // The model can still name any; "find" lists them.
     if (offered.length > 30) {
       const gw = new Set(meaningfulWords(goal).filter((w) => w.length > 2));
       const groups = new Map();
@@ -7938,9 +6185,7 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
       const drop = new Set();
       const moreAt = new Map();
       for (const idx of groups.values()) {
-        // Only a run with a shape of its own - a code, a time, a figure in
-        // it. Two plain words are the shape of half the controls on any
-        // page, and folding those would hide the one the request meant.
+        // Only runs with a shape of their own (a code, a time, a figure).
         const shape = shapeOfLabel(offered[idx[0]].label);
         if (idx.length < 8 || !/[9\-:,.()/%]/.test(shape)) continue;
         const named = idx.filter((i) => meaningfulWords(offered[i].label).some((w) => gw.has(w)));
@@ -7955,41 +6200,22 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
       }
     }
 
-    // A question is read first, not asked about.
-    //
-    // The prompt tells the model "Question: read, do not press", and a 3B
-    // asked to explain a page replied {"name":"Legend","do":"click"} - it
-    // pressed a map control instead. Asking a small model whether to read
-    // is a decision it can get wrong, and there is nothing to get right:
-    // the answer is always yes. So the page is read before the first turn
-    // and the model is handed what it says, which also saves a turn on a
-    // machine where turns are the expensive part.
-    // A condition is read first for the same reason, and keeps its controls:
-    // the answer to "if the gage height is above three feet" is on the page,
-    // and what to do about it is one of the things to press.
+    // A question is read before the first turn and the model is given the
+    // reading; asking a small model whether to read only lets it get that wrong.
+    // A condition is read first too, and keeps its controls.
     const conditionalGoal = IS_CONDITIONAL.test(goal);
-    // "What can I look at under public services" is answered by what the
-    // page lists there, as a reading question is - not by pressing the menu
-    // and stopping.
+    // "What can I look at under X" is answered by what the page lists there.
     const asksWhatIsOffered = WHAT_CAN.test(goal) && !conditionalGoal;
     if (!history.length && !observation && (ASKING_TO_READ.test(goal) || conditionalGoal || asksWhatIsOffered)) {
       const read = await invokeOnActiveTab("readPage", []).catch(() => ({ ok: false }));
       let seen = read.ok ? summariseForModel(read.result) : null;
-      // What a list offers answers "what products can be displayed": the
-      // choices live in a dropdown, which the page's prose never spells out.
-      // Lists whose name shares a word with the question are read out with
-      // their options, hidden ones included - a closed step is still an
-      // answer to what the page can do.
+      // Lists sharing a word with the question are read out with their options,
+      // hidden ones included.
       if (ASKING_TO_READ.test(goal) || asksWhatIsOffered) {
         const { lines, direct } = listChoicesFor(goal, wide.length > controls.length ? wide : controls);
         if (lines.length) seen = `${seen && seen !== "nothing readable" ? seen + "\n" : ""}Choices on this page:\n${lines.join("\n")}`;
-        // "What radar products can be displayed here" is the list, read out.
-        // Handed exactly that list, a 3B still answered with the page title
-        // one run in two. Where one list answers a what-can-be-chosen
-        // question, the page answers it, and the model is not asked.
-        // Several lists answer to the question's words - FIMS has a "Model:"
-        // list per tool - and no one of them is the answer: all of them are.
-        // Asked instead, a 3B pressed one of the lists three times over.
+        // Where lists answer a what-can-be-chosen question, the page answers it and
+        // the model is not asked; several matching lists are all the answer.
         if (lines.length && WHAT_CAN.test(goal) && !conditionalGoal) {
           history.push({ did: "read the page", outcome: direct ? "answered from the list it offers" : "answered from the lists it offers" });
           return { ok: true, answer: direct || lines.join("\n"), history, steps: history.length,
@@ -8011,17 +6237,11 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
           }
         }
       }
-      // Said outright, so neither the model nor the reader takes the text
-      // around a radar image or a map for the whole of what the page shows.
-      // A request to read the page as a whole leads with what the page is:
-      // its title, headings and own words, then its controls by name. The
-      // summary is built for answering a question, so it keeps the tables and
-      // figures and drops the rest - and "read this page" came back as a
-      // handful of label/value pairs with no page around them.
+      // Said outright that a picture or map is not described by its text. "Read
+      // this page" leads with the title, headings and text, then the controls.
       if (/^\s*(?:please\s+)?(?:read|describe|summari[sz]e|explain|interpret)\s+(?:me\s+)?(?:this|the)\s+(?:page|site|screen|app|tool|dashboard|map|chart|graph)\b|^\s*what\s+(?:is|does)\s+this\s+(?:page|site|map|chart|graph)\b/i.test(goal) && read.ok && read.result) {
         const r = read.result;
-        // Look-alikes folded: a page listing 160 radar sites as buttons is
-        // one list, said once with its size and a couple of examples.
+        // Look-alikes folded into one line with a count and examples.
         const shapeOf = (l) => l.replace(/[A-Z]/g, "A").replace(/[a-z]/g, "a").replace(/\d/g, "9").replace(/a{2,}/g, "a").replace(/A{2,}/g, "A").replace(/9+/g, "9");
         const groups = new Map();
         for (const c of controls) {
@@ -8052,10 +6272,8 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
       }
       const data = await pageDataLines(goal);
       seen = composeObservation(seen, await passagesFor(goal), data, 2200);
-      // Worked out already, from the page's own data. Measured live with a 3B:
-      // handed "Minor flood stage here is 10 ft; the latest reading, 2.71 ft,
-      // is 7.29 ft below it", it answered "2.71 ft". Asking it to restate a
-      // sentence it then garbles costs twenty seconds and the right answer.
+      // A figure already worked out from the page's data is the answer; small
+      // models garble restating it.
       if (data.direct && ASKING_TO_READ.test(goal) && !conditionalGoal) {
         history.push({ did: "read the page", outcome: "answered from its data" });
         return { ok: true, answer: data.answer, history, steps: history.length,
@@ -8064,22 +6282,12 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
       if (seen) {
         observation = String(seen).slice(0, 2200);
         history.push({ did: "read the page", outcome: "got its values" });
-        // A question about something the page never mentions has its answer
-        // elsewhere. "what does Atlas 14 say" was read off a map legend and a
-        // 3B answered "Minor Flood". Only for the names of things - a
-        // capitalised term, an acronym, a number - because ordinary words
-        // are phrased differently from page to page ("worst off" answered
-        // correctly from a page that never says worst).
+        // A question naming something the page never mentions (a capitalised term,
+        // an acronym, a number) has its answer elsewhere.
         if (ASKING_TO_READ.test(goal) && !conditionalGoal) {
           const terms = namedTermsIn(goal);
-          // Less the names of the controls: a term that appears only as the
-          // name of a link is a page saying where the answer is, not the
-          // answer. "Current Standard: NOAA Atlas 14" in a menu is not what
-          // Atlas 14 says.
-          // Links that lead elsewhere only. drought.gov's legend entries, "D0 -
-          // Abnormally Dry" through D4, are buttons on the page and the rows of
-          // its table at once; removing every control's name erased the table
-          // the question was about.
+          // Not counting a term that appears only as the name of a link elsewhere;
+          // on-page buttons that are also table rows still count.
           let seenText = String(observation).toLowerCase();
           for (const c of controls) {
             const away = c.goesTo && !/^#|^javascript:/i.test(String(c.goesTo));
@@ -8101,19 +6309,8 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
       }
     }
 
-    // Before spending a turn: is there anything to decide?
-    //
-    // Only on the first step, and only where nothing has been done yet. Once
-    // the run is under way the history is the context and the model is the
-    // one holding it; stepping in after that would be second-guessing a
-    // chain it is halfway through.
-    // A span with one control offering it, the same certainty the chain
-    // planner and the single-request shortcut use - here because a chain
-    // that went to the model reaches each of its clauses through this loop.
-    // A search, in a clause of a chain as on its own. "search the site for
-    // flood safety, then open the first result" sent its first half to the
-    // model, which on its own is asked to type and press - the page's own
-    // search box and its submit were right there.
+    // Before spending a turn, on the first step only: is there anything to
+    // decide? A search clause runs the page's own search box.
     if (!history.length && !note && !onlyModel && SEARCH_CLAUSE.test(goal) && !ASKING_TO_READ.test(goal)) {
       const did = await searchClause(routeGlobal, goal).catch(() => null);
       if (did) {
@@ -8139,17 +6336,13 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
         }
       }
     }
-    // A clause naming one control exactly is pressed, as a request on its
-    // own already is. "zoom in on the location map" names Zoom in; inside a
-    // chain it went to a 3B, which pressed Site Location.
+    // A clause naming one control exactly is pressed.
     if (!history.length && !note && !onlyModel && !IS_CONDITIONAL.test(goal) && !ASKING_TO_READ.test(goal)) {
       const times = timesAsked(goal);
       const nm = namedByClause(controls, times > 1 ? String(goal).replace(REPEAT_TAIL, "").trim() : goal);
       const one = (nm.how === "exact" || nm.how === "named") && nm.named.length === 1 && nm.n === null
         ? nm.named[0] : null;
-      // Not a toggle with a state of its own: "hide graph details" when they
-      // are already hidden must leave them alone, and the path below knows
-      // to; pressing here would reverse them.
+      // Not a toggle with a state of its own: the path below handles those.
       const hasState = one && (typeof one.expanded === "boolean"
         || /^(?:show|hide|expand|collapse|open|close)\b/i.test(String(one.label || "")));
       if (one && !hasState && !TEXT_INPUT_KINDS.has(String(one.type || "").toLowerCase())) {
@@ -8200,16 +6393,11 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
     }
     if (!history.length && !note && !onlyModel && !IS_CONDITIONAL.test(goal) && !ASKING_TO_READ.test(goal)
         && !SEARCH_CLAUSE.test(goal)) {
-      // The whole page, not the first hundred and twenty: NCEI's CSV link sits
-      // below a site menu and a feedback form, and "download the data as
-      // csv" never saw it.
+      // The whole page, since a link may sit past the first OFFER_MAX.
       const wholeHere = wholeNameIn(goal, controls) || (wide.length > controls.length ? wholeNameIn(goal, wide) : null);
       const bySection = wholeHere ? null : sectionQualifierIn(goal, controls);
       let whole = wholeHere || (bySection && bySection.c);
-      // A box that is only a list's include switch is not what a value for
-      // that list asks for: "list stations in Sacramento county" is the
-      // County list's SACRAMENTO, and CDEC's "(And) County" box, every word
-      // of its name in the request, was ticked instead.
+      // A list's include switch is not what a value for that list asks for.
       if (whole && /^(?:checkbox|radio)$/.test(String(whole.type || "").toLowerCase())) {
         const spoken = optionSpokenIn(goal, wide);
         const listName = spoken ? String(spoken.control.label || "").toLowerCase() : "";
@@ -8240,10 +6428,7 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
     if (!history.length && !note) {
       const sure = await decisiveByMeaning(goal, controls).catch(() => null);
       if (sure) {
-        // Which way. "Uncheck snow depth" resolves to the snow depth box as
-        // decisively as "check snow depth" does, and pressing it is the
-        // right control moved the wrong way - a confident wrong answer,
-        // which is worse than asking.
+        // Which way: "uncheck snow depth" must not tick it.
         const isSwitch = /^(checkbox|radio)$/.test(String(sure.control.type || "").toLowerCase());
         const wantsOff = /\b(uncheck|untick|turn\s+off|switch\s+off|disable|deselect|remove|clear|hide)\b/i
           .test(goal);
@@ -8266,16 +6451,11 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
           return { ok: true, answer: null, history, steps: history.length,
             tookMs: Date.now() - began, said: null, withoutModel: true };
         }
-        // It did not take, or it opened something. Either way this is not the
-        // clear case it looked like, and the model gets the turn it would
-        // have had.
+        // It did not take, or opened something: the model gets its turn.
       }
     }
 
-    // Named whole, and greyed out. USAspending's Show New Awards Only is
-    // disabled until a time period is chosen; it is not offered, so "only
-    // show new awards" sent a 4B to press a Dropdown Toggle Button instead.
-    // Saying so is the answer - pressing something else is not.
+    // Named whole and disabled: say so rather than press something else.
     if (!history.length && !ASKING_TO_READ.test(goal) && !IS_CONDITIONAL.test(goal)) {
       const asked = meaningfulWords(goal).filter((w) => !CONTROL_VERB.test(w) && !verbFamily(w) && !KIND_WORDS.has(w));
       const whole = (c) => { const own = meaningfulWords(String(c.label || "")).filter((w) => w.length > 2 && !CONTROL_VERB.test(w));
@@ -8286,12 +6466,7 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
       }
     }
     const thoughtAt = Date.now();
-    // A question whose page has already been read is a reading, not a
-    // decision. Sending the controls as well cost about fourteen hundred
-    // tokens of prefill per turn and taught the model to press something:
-    // "explain this data" came back {"name":"Legend","do":"click"} from a
-    // 3B that had been shown a hundred and fifteen things to press and
-    // twenty-five lines of rules about pressing them.
+    // A question whose page was read gets no controls in its prompt.
     const readingOnly = !!observation && ASKING_TO_READ.test(goal) && !readFellThrough;
     const asked = await Promise.race([
       askModelForStep(readingOnly ? {
@@ -8310,10 +6485,7 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
         Math.max(5000, deadline - Date.now()))),
     ]);
     if (asked.raw) lastSaid = String(asked.raw).slice(0, 200);
-    // A reader whose reply would not parse still wrote an answer. "explain
-    // what this map shows" came back as JSON cut off mid-object, the run
-    // reported the model as unable to answer, and the keyword fallback read
-    // out the map's settings - Filter, Enabled, Opacity - instead.
+    // A reader's reply that would not parse may still hold an answer.
     if (!asked.ok && !asked.timedOut && readingOnly && asked.raw) {
       const salvaged = answerTextOf(null, asked.raw);
       if (salvaged) {
@@ -8322,9 +6494,7 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
       }
     }
     if (!asked.ok) {
-      // Out of time with something already done is a partial result, not a
-      // failure - and reporting failure would send this to the scorer, which
-      // would start the instruction again from the top.
+      // Out of time with something done is partial, not failed.
       if (asked.timedOut) return { ...giveUp("the model did not answer in time"), outOfTime: true };
       return { ok: false, error: asked.error, history, modelUnavailable: true,
         said: lastSaid || String(asked.error || "").slice(0, 200) };
@@ -8332,25 +6502,15 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
 
     const thoughtMs = Date.now() - thoughtAt;
     if (asked.ok) lastTurnMs = lastTurnMs ? Math.round(lastTurnMs * 0.4 + thoughtMs * 0.6) : thoughtMs;
-    // Kept for the card. Prefill and decode are fixed by opposite work -
-    // a shorter prompt against a shorter reply - and until this was reported
-    // there was no way to know which half of a slow turn to go after.
+    // Prefill and decode cost, kept for the card.
     if (asked.cost) lastTurnCost = asked.cost;
     const s = asked.step || {};
-    // What it says the request means. This is the only window onto whether a
-    // choice was reasoning or word-matching, and it is the thing worth
-    // reading on a card that went wrong.
+    // The model's stated reason, for the card.
     const why = String(s.why || s.reason || s.because || "").trim().slice(0, 90);
     let act = String(s.do || "").toLowerCase();
     if (!AGENT_ACTIONS.has(act) && ACTION_SYNONYMS.has(act)) act = ACTION_SYNONYMS.get(act);
-    // A reader was shown no controls, so whatever it sends back is an answer
-    // or an admission that it has none - never an action. Asked "how much
-    // rain has already fallen", a 3B replied {"amount":"0","unit":"mi",
-    // "explanation":"The table does not provide information on the amount of
-    // rain that has already fallen."} - a correct "not here" in its own
-    // shape - and was told "undefined" is not an action until the run ended.
-    // Asked to summarise, another replied with a click on a control it had
-    // not been shown. Both mean the page did not answer it.
+    // A reader is shown no controls, so its reply is an answer or an admission,
+    // never an action.
     if (readingOnly && (act !== "finish" || !String(s.answer || "").trim())) {
       // A click on a named control is not an answer, however it is phrased.
       const said = s.name && act === "click" ? "" : answerTextOf(s, asked.raw);
@@ -8368,8 +6528,7 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
       continue;
     }
     if (!AGENT_ACTIONS.has(act)) {
-      // A model that answers off-format gets told once, then the loop ends.
-      // Looping on a malformed reply burns a multi-second turn per attempt.
+      // One correction for an off-format reply, then the loop ends.
       if (!correct(`"${s.do}" is not one of the actions.`
         + " Use click, check, select, type, read or finish.")) {
         return giveUp(`the model kept asking for "${String(s.do).slice(0, 30)}", which is not an action here`);
@@ -8379,8 +6538,7 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
     note = null;
 
     if (act === "finish") {
-      // Not "done" with the thing asked for on screen and never pressed:
-      // "open transportation and show the bus route" ended at Bus Routes.
+      // Not "done" while the thing asked for is on screen and unpressed.
       if (!ASKING_TO_READ.test(goal) && !readingOnly) {
         const named = wholeNamedAmong(goal, controls);
         const touched = (l) => history.some((h) => String(h.label || "").toLowerCase().trim() === String(l).toLowerCase().trim()
@@ -8393,13 +6551,8 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
       return { ok: true, answer: String(s.answer || "").slice(0, 600), history,
         steps: history.length, tookMs: Date.now() - began, said: lastSaid };
     }
-    // Typing is not searching. fill() leaves the words in the box and the
-    // value did change, so a verification check calls it a success - a search
-    // that looks performed and was not. The page's own box is found and
-    // submitted, which is machinery that already existed and that the model
-    // had no way to reach: asked to "search how to survive a drought" it
-    // pressed a link called Public Health, because typing and pressing were
-    // the only two things it had been offered.
+    // "search" types into the page's box and submits; typing alone is not
+    // searching.
     if (act === "search") {
       const box = findSearchBox(controls);
       if (!box) {
@@ -8415,9 +6568,7 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
         }
         continue;
       }
-      // Searching the same words twice is the same search. The repeat guard
-      // below keys on a control's label and never saw this branch, so a
-      // model that answered "search" every turn searched six times.
+      // The same search twice is one search.
       if (history.some((h) => h.key === `search|${words.toLowerCase()}`)) {
         return { ok: true, answer: null, history, steps: history.length, repeated: true,
           tookMs: Date.now() - began, said: lastSaid };
@@ -8435,9 +6586,7 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
         ok: went, changed: went, label: box.label,
       });
       if (!went) return giveUp("the page's search would not run");
-      // One clause asking for a search, and the search ran: there is nothing
-      // left to decide, and the turn that would ask is a turn of somebody's
-      // waiting.
+      // A single search clause that ran is done.
       if (!mayHaveMore) {
         return { ok: true, answer: null, history, steps: history.length,
           tookMs: Date.now() - began, said: lastSaid };
@@ -8446,11 +6595,7 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
       continue;
     }
 
-    // The model narrowing the list itself. A hundred and twenty controls is
-    // a lot to choose from, and the alternative - us deciding which are
-    // relevant before showing them - is the scorer choosing wearing the
-    // model's name. This way it says what it is looking for and gets back
-    // what answers to that, which is retrieval it directed.
+    // "find": the model narrows the list itself by saying what it is looking for.
     if (act === "find") {
       const words = String(s.words ?? s.value ?? s.query ?? "").toLowerCase()
         .split(/[^a-z0-9]+/).filter((w) => w.length > 2);
@@ -8476,11 +6621,7 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
     }
 
     if (act === "read") {
-      // Two reads with no action between them cannot differ - nothing has
-      // touched the page - so the second is a turn of the model plus a full
-      // page pass, which is the most expensive thing here, for a reading it
-      // already has. A model that answers "read" every turn spent the whole
-      // run doing it.
+      // Two reads with no action between them are the same; refused.
       if ((history[history.length - 1] || {}).did === "read the page") {
         if (!correct("You already read the page and its values are above."
           + " Act on a control, or finish with an answer.")) {
@@ -8490,15 +6631,8 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
       }
       const read = await invokeOnActiveTab("readPage", []).catch(() => ({ ok: false }));
       let seen = read.ok ? summariseForModel(read.result) : "could not read the page";
-      // The numbers behind the picture, where the picture cannot be read.
-      //
-      // A chart painted to a canvas yields nothing to readPage, by
-      // construction - and after "view the 7 day graph" a canvas hydrograph
-      // is the whole of what the page is for. So "explain what the data is
-      // saying" was answered from the furniture around a chart whose series
-      // this extension had already captured, off the request the chart
-      // itself made. Reading the picture is guesswork; reading what it drew
-      // is not.
+      // A canvas chart yields no text, so the data it was drawn from (captured
+      // from the page's own request) is read instead.
       const data = await pageDataLines(goal);
       seen = composeObservation(read.ok ? seen : null, read.ok ? await passagesFor(goal) : null, data, 2200);
       observation = seen;
@@ -8507,67 +6641,35 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
       continue;
     }
 
-    // By name first, by number second. A 1.5B replied
-    // {"n":108,"do":"check","on":true} to "enable snow depth" on a page with
-    // fewer controls than that - a perfectly formed decision, in the right
-    // format, about a control that did not exist. It had understood the task
-    // completely and could not count a hundred-odd numbered lines, which is
-    // not something a model of that size is going to get better at.
-    //
-    // Naming the control it wants is the part that needs intelligence -
-    // mapping "how deep is the snow" onto "Snow Depth" is the whole job -
-    // and turning that name into a selector is plumbing. So the reference is
-    // resolved here: exact first, then a single unmistakable partial match.
-    // Never a best-of-several: two candidates is a reference that did not
-    // land, and guessing between them is how a confident wrong action gets
-    // made, only with the model's name on it this time.
+    // Controls are referred to by name, resolved here: exact first, then a
+    // single unmistakable partial match, never a best of several.
     const flatLabel = (t) => String(t || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
-    // The verb the request was phrased with, taken back off. Asked to
-    // "enable snow depth", a 3B replied {"name":"Enable Snow Depth"} - it had
-    // found the right control and handed back the instruction's wording
-    // rather than the page's. That is a reasonable thing for a model to do
-    // and a poor reason to fail.
+    // The instruction's verb comes off a returned name ("Enable Snow Depth").
     const NAMED_LEAD = /^(?:please\s+)?(?:click|press|tap|select|choose|pick|set|toggle|enable|disable|turn\s+(?:on|off)|switch\s+(?:on|off)|check|tick|open|show|display)\s+/;
-    // A kind is not a name. When the two notations collided a model replied
-    // {"name":"<button>"}, and a page full of buttons would have let that
-    // resolve to whichever came first - a confident wrong press built out of
-    // our own formatting. Refused by name, so it cannot happen again however
-    // the prompt is written.
+    // A kind ("<button>") is not a name.
     const KIND_WORD = /^(button|link|a|checkbox|radio|select|option|input|textarea|control|name|text)$/;
-    // The prompt writes a control as `label (checkbox) off`, and a 3B copies
-    // the line back whole: "same time span in (checkbox)" for the prior-year
-    // overlay - the right control - and "Gage height, feet (svg)" for the
-    // stage. Both were resolved as names nothing on the page wears. The
-    // notation is ours, so it is taken off before the name is looked up.
+    // The prompt's own notation, "(checkbox) off", comes off a returned name.
     const namedRaw = String(s.name || s.label || s.control || s.target || "")
       .replace(/\s*\((?:checkbox|radio|button|link|a|select|select-one|input|text|textbox|search|svg|option|combobox|listbox|menu|tab|switch|img|image|date|number|range|submit)\)(?:\s+(?:on|off|checked|unchecked|open|closed))?\s*$/i, "")
       .replace(/^[<\[(]+|[>\])]+$/g, "");
     const rawName = KIND_WORD.test(flatLabel(namedRaw)) ? "" : flatLabel(namedRaw);
     const wantedName = rawName.replace(NAMED_LEAD, "").trim() || rawName;
-    // Written as something that can be run again. After opening a chooser or
-    // a panel the model's answer has not changed - only our view of the page
-    // has - so asking it a second time buys nothing and costs a decision,
-    // which on this hardware is thirteen seconds and was the difference
-    // between finding Alaska and running out of time to look.
+    // Written to be re-run after opening a chooser or panel without asking the
+    // model again.
     const resolveIn = (list) => {
       let found = null;
       let many = null;
       if (wantedName) {
         for (const candidate of [rawName, wantedName]) {
           if (found || !candidate) continue;
-          // The same link twice is one choice. water.noaa.gov lists National
-          // Water Model in its menu and again in the Resources panel; both go
-          // to one page, and treating them as two ended the run with "names
-          // more than one" over a choice that did not exist.
+          // The same link twice (same destination) is one choice.
           const oneDestination = (xs) => xs.length > 1
             && xs.every((c) => c.goesTo && c.goesTo === xs[0].goesTo);
           const preferShown = (xs) => xs.find((c) => !c.hidden) || xs[0];
           const exact = list.filter((c) => flatLabel(c.label) === candidate);
           if (exact.length === 1) { found = exact[0]; break; }
           if (oneDestination(exact)) { found = preferShown(exact); break; }
-          // A label inside the name counts only when nothing wears the whole
-          // name: "National Water Model" asked for, a button called National
-          // is not a second candidate for it.
+          // A label inside the name counts only when nothing wears the whole name.
           const holdsIt = list.filter((c) => { const l = flatLabel(c.label); return l && l.includes(candidate); });
           const part = holdsIt.length ? holdsIt : list.filter((c) => {
             const l = flatLabel(c.label);
@@ -8575,17 +6677,9 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
           });
           if (part.length === 1) { found = part[0]; break; }
           if (oneDestination(part)) { found = preferShown(part); break; }
-          // The request's own words, where the model's name fits several. Asked
-          // for "the water temperature from the multiparameter sonde", a 3B
-          // named "Graph Temperature, water, degrees Celsiu" - cut short, and
-          // fitting all seven temperature series. "multiparameter sonde" is in
-          // the request and on two of them.
-          // Judged on the words that tell the candidates apart, not on every
-          // word: five buttons all read "Show these data types", and what
-          // differs is the section - Daily data, Statistical tables for select
-          // daily data. Counting every shared word scored those two alike for
-          // "show the daily data types"; the one whose distinguishing words the
-          // request covers, with fewest left over, is the one it describes.
+          // Where the name fits several, the request's own distinguishing words pick
+          // one: the candidate whose distinguishing words the request covers, with
+          // fewest left over.
           let pool = part;
           if (part.length > 1 && goalWords.length) {
             const wordsOf = (c) => new Set(meaningfulWords(String(c.label || "")));
@@ -8601,29 +6695,18 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
             if (best >= 1) pool = scored.filter((x) => x.n === best).map((x) => x.c);
             if (pool.length === 1) { found = pool[0]; break; }
           }
-          // The plain one, where the rest are it with a qualifier. A gauge page
-          // lists "Temperature ... From multiparameter sonde" and the same
-          // words followed by ", [Discontinued]"; a model asking for the
-          // first, cut short by the prompt, was told its name fitted two.
+          // The plain one, where the rest add a qualifier (", [Discontinued]").
           const base = pool.filter((c) => {
             const l = flatLabel(c.label);
             return pool.every((o) => o === c || flatLabel(o.label).startsWith(l));
           });
           if (base.length === 1) { found = base[0]; break; }
-          // The request said which: "search the site for flash drought, then
-          // open the first result" reached the results, the model named the
-          // first result's title, and that title is on the page twice - the
-          // run stopped with "names more than one". The first in page order is
-          // the first.
+          // "the first result": the first in page order.
           if (/\b(?:first|top)\b/i.test(goal) && pool.length > 1) { found = pool[0]; break; }
-          // One on screen and the rest tucked away: NASS draws "Get Data" as a
-          // span over a hidden button of the same name, and the model, naming
-          // what it can see, was told the name fitted two.
+          // One on screen and the rest hidden: the one on screen.
           const shown = pool.filter((c) => !c.hidden);
           if (shown.length === 1) { found = shown[0]; break; }
-          // Recorded rather than resolved. Two controls answering to one
-          // name is a reference that did not land, and picking between them
-          // is the confident wrong action this project exists to avoid.
+          // Still several: recorded, not resolved.
           if (part.length > 1) many = part.slice(0, 4).map((c) => c.label);
         }
       }
@@ -8648,21 +6731,12 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
     }
     let target = first.found;
     let several = first.many;
-    // The value, where the model named that instead of the control holding
-    // it. Asked to "select alaska" the natural thing to say is "Alaska", and
-    // that is an option on a dropdown rather than a control in its own
-    // right - so the reference is resolved against the options too, and the
-    // action becomes the selection it obviously meant. One list only: a
-    // value that appears in two dropdowns is a reference that did not land.
+    // The model named a value ("Alaska") rather than its list: if exactly one
+    // list holds it, select it there.
     let optionWanted = first.opt;
     let valueIsTheControl = false;
-    // The value, where the model named a control that cannot hold it. Asked
-    // to "change map to satellite" it replied {"name":"Map","do":"select",
-    // "value":"Satellite"} - the right intention exactly, and "Map" is a
-    // button, so selecting anything on it is impossible and the whole
-    // request died on the naming. If precisely one list holds that value, or
-    // precisely one control is called it, that is where the value goes.
-    // One only: a value in two places is a reference that did not land.
+    // Or named a control that cannot hold the value: if exactly one list holds
+    // it, or one control is called it, it goes there.
     const wantedValue = flatLabel(s.value);
     if (!optionWanted && wantedValue && (!target || !actionFits(act, target))) {
       const holders = controls.filter((c) => (c.options || []).some(
@@ -8672,15 +6746,11 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
         const hit = (target.options || []).find((o) => flatLabel(o.text || o.value) === wantedValue);
         optionWanted = hit ? (hit.text || hit.value) : null;
       } else {
-        // Or a control of its own wearing that name - a basemap is as often
-        // a row of buttons as a dropdown.
+        // A control called the value (basemaps are often buttons).
         const called = controls.filter((c) => flatLabel(c.label) === wantedValue);
         if (called.length === 1) { target = called[0]; valueIsTheControl = true; }
       }
-      // The value is the control's own name. "pull up HEFS" came back as
-      // {"name":"HEFS","do":"select","value":"Hydrologic Ensemble Forecast
-      // System"} - the link, named twice - and was refused for asking a link
-      // to select something.
+      // The value is the control's own name: press it.
       if (target && !valueIsTheControl && !optionWanted) {
         const own = flatLabel(target.label);
         if (own && wantedValue.length >= 4 && (own.includes(wantedValue) || wantedValue.includes(own))) {
@@ -8688,13 +6758,8 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
         }
       }
     }
-    // Still nothing, but the page may be holding it behind something. Asked
-    // to "change map to topographical" the model replied
-    // {"name":"Topographic","do":"click"} - the right option, mapped from
-    // the right word - and on water.noaa.gov the basemap list lives inside
-    // the Layers panel, so nothing visible was called that and a correct
-    // answer was refused. The model is not going to guess the name of a
-    // door it cannot see; the page already records which one opens what.
+    // Nothing visible by that name: the page records what opens what, so the
+    // door holding it is opened.
     if (!target && wantedName) {
       const everything = (inv.result && inv.result.controls) || [];
       const behind = everything.filter((c) => !c.disabled && c.revealedBy
@@ -8710,8 +6775,7 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
           outcome: opened && opened.ok ? `revealed ${(opened.result || {}).appeared || 0}` : "would not open",
           ok: !!(opened && opened.ok), changed: !!(opened && opened.ok), label: door.revealedByLabel,
         });
-        // The next turn reads the page again and finds it in the open. No
-        // model call is spent on the door itself.
+        // The next turn finds it in the open; no model call for the door.
         const afterDoor = await readInventory();
         if (afterDoor.ok) {
           controls = controlsForModel(afterDoor.result);
@@ -8733,29 +6797,17 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
         }
       }
     }
-    // Nothing answers to that name, and a closed chooser may be holding the
-    // answer. A custom dropdown keeps its choices out of the document until
-    // it is opened - a native select lists them, one built from a button and
-    // a listbox does not - so "select alaska" named Alaska correctly and
-    // Alaska did not exist yet. Opening it and looking again is what a
-    // person does, and it is the only way those choices can be seen at all.
+    // A closed custom dropdown may hold the answer (its choices are not in the
+    // document until it opens): open it and look again.
     if (!target && wantedName) {
-      // A chooser, not any collapsed thing. opensPanel is true of every
-      // accordion on the page, so this was opening three arbitrary panels
-      // whenever a name did not resolve - pressing things on somebody's page
-      // on the strength of not having found something, which is the harm
-      // this whole design keeps removing. A panel holding a named control is
-      // already handled above, by name, through what the page says opens it.
+      // A chooser only, never any collapsed panel.
       const closed = controls.filter((c) => !openedChoosers.has(c.selector)
         && c.expanded === false
         && /^(combobox|listbox)$/.test(String(c.kind || "").toLowerCase()));
       if (closed.length && openedChoosers.size < 2) {
         const chooser = closed[0];
         openedChoosers.add(chooser.selector);
-        // Through runVerified, like every other action: pageClick is the
-        // tool's name and click is the page's, and calling the wrong one
-        // quietly did nothing at all - the chooser was never opened and the
-        // next turn looked at the same closed page.
+        // Through runVerified, like every other action.
         const opened = await runVerified(routeGlobal,
           { name: "pageClick", args: { selector: chooser.selector } }).catch(() => null);
         forgetPageTools();
@@ -8764,9 +6816,7 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
           outcome: opened && opened.ok !== false ? "open" : "would not open",
           ok: !!(opened && opened.ok !== false), changed: false, label: chooser.label,
         });
-        // Look again now. The model has already said what it wants; only
-        // the page has changed, so another decision would ask it the same
-        // question and be given the same answer thirteen seconds later.
+        // Look again without asking the model; only the page changed.
         const after = await readInventory();
         if (after.ok) {
           controls = controlsForModel(after.result);
@@ -8793,13 +6843,8 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
     if (!target) {
       const asked = wantedName ? `"${String(s.name || s.label || s.control).slice(0, 40)}"`
         : `control ${s.n}`;
-      // Where the request's own distinctive words are. "where do I sign up for
-      // SKYWARN" came back as "SIGN UP", which is on nothing - while one
-      // control on the page, SKYWARN Storm Spotters, carries the word that
-      // makes the request what it is. Told only "that is not here", a 3B
-      // guessed again; told where the word is, it has something to go on.
-      // Retrieval over the request's words, never a choice made for it, and
-      // only the words few controls share.
+      // Where the request's distinctive words are on the page, to point the model
+      // there. Retrieval only, never a choice made for it.
       const carrying = (() => {
         const labels = controls.map((c) => String(c.label || "").toLowerCase());
         const rare = meaningfulWords(goal).filter((w) => w.length > 3 && !CONTROL_VERB.test(w)
@@ -8808,9 +6853,7 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
         return controls.filter((c) => rare.some(
           (w) => wordMatchesText(w, String(c.label || "").toLowerCase()) === "exact")).slice(0, 3);
       })();
-      // Which of the two it was. "Nothing here is called that" and "several
-      // things are" want different next moves from the model, and saying
-      // only that it failed tells it nothing it can act on.
+      // Says whether nothing or several controls answer to the name.
       const why = several
         ? `More than one control answers to ${asked}: ${several.join(", ")}.`
           + " Name one of them exactly."
@@ -8827,40 +6870,13 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
       continue;
     }
 
-    // It already did this. A 3B model repeats: asked to click 30 days it
-    // clicked 30 days, saw "the page changed", and then clicked it four more
-    // times and checked it for good measure - six turns to do one thing once.
-    // The history is in the prompt and saying "do not repeat yourself" in
-    // there does not hold, so the loop enforces it.
-    //
-    // Repeating something that worked means the job is done. Repeating
-    // something that did nothing means this control is not the answer, and
-    // the next-best one deserves the turn.
-    // Keyed on the label, not the selector. "Related links" is a toggle:
-    // clicking it changes the page, the page reflows, and its positional
-    // selector is not what it was - so every turn looked like a new control
-    // and the guard never matched. Six clicks on one link, all reporting
-    // "the page changed", and revisions never reached. The label is the
-    // stable thing about a control; the selector is not, which is the same
-    // lesson the click path learned earlier.
+    // Repeats are enforced here: repeating something that worked means done;
+    // repeating something that did nothing means try the next. Keyed on the
+    // label, since a toggle's selector changes as the page reflows.
     const label = String(target.label || "").trim().toLowerCase();
-    // The verb the model reached for, unless the reference resolved to
-    // something that settles the action by itself: a value inside a list is
-    // selected, and a control wearing the value's name is pressed. Judging
-    // the original verb here rejected both - "change map to satellite"
-    // resolved onto a Satellite button and was then refused for asking a
-    // button to select something.
-    // An option in a listbox is chosen by clicking it - there is no select
-    // to set, because a custom dropdown is a button and a list of items. The
-    // model naturally says "select Alaska", and refusing that for being the
-    // wrong verb left the right control, found inside the chooser we had
-    // just opened for it, untouched.
-    // A chooser with nothing in it yet. Asked to select Alaska the model
-    // answered {"name":"Select a state","do":"select","value":"Alaska"} -
-    // the control, the action and the value, all correct - and a custom
-    // dropdown has no options until it is opened, so selecting on it is
-    // impossible and the whole request died on that. Opening it is what
-    // selecting means here, and the value is picked from what appears.
+    // The model's verb, unless the reference settles it: a value in a list is
+    // selected, a control wearing the value's name is pressed, an option in a
+    // listbox is clicked, and an empty custom chooser is opened.
     const emptyChooser = /^(select|choose|pick)$/.test(act)
       && !(target.options || []).length
       && (String(target.kind || "").toLowerCase() === "combobox"
@@ -8868,27 +6884,12 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
     const ariaOption = String(target.kind || "").toLowerCase() === "option"
       && !/^(select|option)$/.test(String(target.tag || "").toLowerCase());
     const switchTarget = /^(checkbox|radio)$/.test(String(target.type || "").toLowerCase());
-    // A switch is exempt from the verb because "click", "select" and "check"
-    // all mean choosing it. Typing into one means nothing: asked for "raw
-    // rows instead of a picture", a 3B typed into the Nitrate radio, the
-    // radio was chosen, and the card said "changed" about a request for a
-    // table.
+    // A switch accepts click, select and check, but not typing.
     if (!optionWanted && !valueIsTheControl && !(switchTarget && act !== "type") && !ariaOption
         && !emptyChooser && !actionFits(act, target)) {
-      // The verb says what the person wants; the markup says how it is done.
-      // Every exception above this line was added one at a time for one
-      // phrasing, and a plain link called "GIS Data" fitted none of them:
-      // "select data and select gis data and select shp" clicked Data, was
-      // told selecting a link is impossible, and gave up on the other two
-      // thirds of the request. "Select GIS Data" and "click GIS Data" are
-      // the same sentence when GIS Data is a link.
-      //
-      // So anything pressable is pressed rather than refused. This is safe
-      // in the way the old check-a-link bug was not: a press is verified, so
-      // a wrong guess comes back as "nothing changed" instead of a confident
-      // claim that it worked. Typing into a button has no such reading and
-      // is still refused, and so is turning a link off, which a press
-      // cannot express.
+      // Anything pressable is pressed rather than refused for the verb ("select GIS
+      // Data" on a link). Safe because a press is verified. Typing into a button and
+      // turning a link off are still refused.
       const pressInstead = /^(select|choose|pick)$/.test(act) ? !wantedValue
         : act === "check" ? s.on !== false
         : false;
@@ -8902,20 +6903,11 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
       }
     }
 
-    // Any action on a control that already moved, not just the same action.
-    // The model clicked Related links, saw the page change, and then checked
-    // the same link - a different action, so the guard let it through.
+    // Any action on a control that already moved, not just the same one.
     const repeatKey = `${act}|${label}`;
-    // Asking again for a name already pressed is asking for the same thing,
-    // even when that name now resolves somewhere else. "set it to thirty
-    // days and then show the legend" pressed Show legend - which then read
-    // Hide legend - and the model, asked what next, said "Show legend"
-    // again. There was no Show legend any more, so the nearest name won: a
-    // map widget whose text begins "USGS Topo Imagery Hydro+-Legend", pressed
-    // as a third step nobody asked for.
-    // Pressed, not necessarily changed: live, Show legend's press moved no
-    // signature this can see, so requiring a change let the second ask
-    // through to the map widget anyway.
+    // Asking again for a name already pressed is the same request, even if the
+    // name now resolves elsewhere (Show legend became Hide legend). Pressed counts,
+    // changed or not.
     const sameNameAgain = wantedName && history.find((h) => h.ok !== false
       && h.label && flatLabel(h.label) === wantedName && h.label !== target.label);
     const already = history.find((h) => h.key === repeatKey)
@@ -8923,14 +6915,8 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
       || sameNameAgain;
     if (already) {
       if (already.changed || already.satisfied || already === sameNameAgain) {
-        // One nudge before ending. Ending here outright was right for "click
-        // 30 days" and wrong for everything that has a second half: not
-        // every compound instruction splits - "click Learn More, compare the
-        // last two weeks and summarize the difference" has no splitting verb
-        // in it, so the model has to chain inside one run - and the first
-        // successful action ended the run before the rest was reached.
-        // It is also wrong while the only thing that has worked was a way in
-        // rather than the thing asked for.
+        // One nudge before ending, unless the request is done and has no second
+        // half, or the only success so far was a way in.
         if (nudged || (reachedIt() && !mayHaveMore)) {
           return { ok: true, answer: null, history, steps: history.length, repeated: true,
             tookMs: Date.now() - began, said: lastSaid };
@@ -8940,31 +6926,11 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
           + " Do the next thing the request asks for, or finish with an answer.";
         continue;
       }
-      /* Saying it again is insisting, and insisting is judgment.
-       *
-       * "Hide the extra detail" on a monitoring location: the shortlist put
-       * two controls in front of a 3B, it chose "Hide graph details", which
-       * is the right one, and this rejected it - because pressing it moved
-       * no page signature, so it was recorded as having done nothing, and
-       * the model was told to choose something else. It said the same thing
-       * again. Sixty-two seconds later the card read "nothing here clearly
-       * does that" about a correct answer the model had given three times.
-       *
-       * Nothing changed is not the same as nothing happened. A disclosure
-       * that hides a section, a link that opens a tab, a handler this cannot
-       * see - every one of them presses correctly and moves nothing
-       * measurable, and every other path in this extension already says so
-       * rather than calling it a failure. One nudge is worth it in case the
-       * model simply looped; a second naming of the same control is the
-       * model disagreeing with the verdict, and on this evidence it is
-       * right more often than the verdict is.
+      /* Naming the same control again is insisting, and is honoured: a press that
+       * moved nothing measurable (a disclosure, a new tab) may still be right.
        */
-      // Taken at its word the second time it says so, not the third. The
-      // nudge was buying one more turn - fifteen seconds on the machine
-      // this was measured on - to ask a model that had already answered
-      // correctly to answer differently. The press is already in the
-      // history; this marks it rather than recording it twice, so a run
-      // that did one thing still reports one step.
+      // Honoured the second time; the press already in the history is marked
+      // unconfirmed rather than recorded twice.
       already.ok = true;
       already.unconfirmed = true;
       already.outcome = "pressed, though nothing on the page visibly changed";
@@ -8972,12 +6938,8 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
         unconfirmed: true, tookMs: Date.now() - began, said: lastSaid };
     }
 
-    // A toggle whose label names an action rather than a state: "Show
-    // legend", "Hide graph details". aria-expanded says which way it
-    // currently is, and pressing one already the asked-for way reverses it -
-    // so "hide graph details and show legnd" pressed both and did the
-    // opposite of each. What is asked for is in the request; the label is
-    // just what the button calls itself.
+    // A toggle labelled with an action ("Show legend"): aria-expanded says which
+    // way it is, and one already as asked is left alone.
     if (act === "click" && typeof target.expanded === "boolean") {
       const wantShown = /\b(show|open|expand|reveal|display|unhide)\b/i.test(goal)
         && !/\b(hide|close|collapse|shut|dismiss)\b/i.test(goal);
@@ -8998,11 +6960,7 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
       }
     }
 
-    // A disclosure that is already open does not need clicking, and clicking
-    // it shuts it - taking with it the thing the rest of the request was
-    // going to reach. "click about and click nwps user guide" found About
-    // already open, closed it, and then could not find the guide that had
-    // been inside. Asked plainly to close something, it still closes it.
+    // An open disclosure is not clicked shut unless the request asks to close it.
     if (act === "click" && target.opensPanel && target.expanded === true
         && !/\b(close|collapse|hide|shut|dismiss)\b/i.test(goal)) {
       history.push({
@@ -9015,25 +6973,15 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
       continue;
     }
 
-    // A number in the request has to be the number on the control. "30 days"
-    // and "7 days" share the word that matters least, so any-word matching
-    // called them related and the wrong radio was pressed - the same shape
-    // as HUC-08 answered with HUC-06. A control carrying no number at all is
-    // not contradicting anything; one carrying a different number is.
+    // A number in the request must be the control's number.
     const askedNums = String(goal).match(/\b\d+\b/g) || [];
     const labelNums = String(target.label || "").match(/\b\d+\b/g) || [];
     const numbersAgree = figuresAgree(askedNums, labelNums);
-    // The model named a list and the request named the value. Asked to
-    // "select alaska" it replied {"name":"Select a state","do":"click"} -
-    // the right control exactly - and clicking a dropdown does nothing, so
-    // a correct answer produced no change and then ran out of time. The
-    // model's job is which control; the value is in the words already.
+    // The model named a list and the request named the value: choose the value.
     if (!optionWanted && (target.options || []).length) {
       const saidFlat = flatLabel(goal);
-      // The label left out only where it is a real name: a list with none
-      // is labelled with its own options run together - "-- select an
-      // option --Cedar Rapids (D)Des Moines" - and every option is "in" it.
-      // A tag in brackets is not part of the name: "Cedar Rapids (D)".
+      // Ignoring a "label" that is only the options run together, and bracketed
+      // tags.
       const ownText = flatLabel((target.options || []).map((o) => o.text || o.value).join(" "));
       const realLabel = flatLabel(target.label) === ownText || ownText.startsWith(flatLabel(target.label).slice(0, 20))
         ? "" : flatLabel(target.label);
@@ -9045,20 +6993,9 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
       });
       if (inWords.length === 1) optionWanted = inWords[0].text || inWords[0].value;
     }
-    // A word most of the page's controls wear is not evidence that this one
-    // is the right control. "click last month of data" landed on "Last page,
-    // page 42" because that page carries dozens of controls saying last, and
-    // matching any single word counted as naming. Month appears on nothing,
-    // data on a handful; those carry information, last does not.
-    //
-    // Worked out from the page rather than from a list of stop words, so it
-    // adapts: a word is distinctive here if few controls here use it. Where
-    // the request has distinctive words, the pick has to answer to one of
-    // them; where it has none, any match is all there is to go on.
-    // Over the list the choice came from. A control past the first hundred
-    // and twenty, measured against only those, finds none of the request's
-    // words anywhere - "alaska" is on nothing before Jump to Alaska - and is
-    // refused as naming nothing of it.
+    // A word most controls wear is not evidence: the pick must answer to one of
+    // the request's distinctive words (rare among this page's controls), measured
+    // over the list the choice came from.
     const labelsHere = (controls.includes(target) ? controls : wide)
       .map((c) => String(c.label || "").toLowerCase());
     const spreadOf = (w) => labelsHere.filter((l) => wordMatchesText(w, l)).length;
@@ -9067,20 +7004,11 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
       const n = spreadOf(w);
       return n > 0 && n <= tooCommon;
     });
-    // No fallback to the common words. Falling back to them was the bug in
-    // miniature: "click last month of data" has month, which is on nothing,
-    // and last, which is on everything, so falling back meant last decided
-    // it after all. Where a request offers nothing distinctive there is no
-    // positive evidence, and the question below is the right response to
-    // that rather than a shrug.
+    // No fallback to common words when the request has no distinctive one; the
+    // question below handles that.
     const matchWords = telling;
-    // By meaning as well as by word. "I need this file saved on my computer"
-    // got the answer Download data from a 3B, and it was turned away as a
-    // control the request does not name - which it does, in every way but
-    // the word. The vocabulary says what a request is about and what a
-    // control is; where those agree, that is naming. "chart" is left out:
-    // on a gauge page nearly every control is a graph of something, so it
-    // tells one from another not at all.
+    // Naming by meaning counts too ("saved on my computer" names Download).
+    // "chart" is skipped: nearly every gauge-page control is a chart.
     const namesByMeaning = (() => {
       const skip = new Set(["chart"]);
       // Only what is wanted: "the stage rather than the flow" is not about flow.
@@ -9094,11 +7022,7 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
       || (numbersAgree && namesByMeaning)
       || (numbersAgree
         && matchWords.some((w) => wordMatchesText(w, String(target.label || "").toLowerCase())));
-    // The request said what it does not want. "plot the stage rather than
-    // the flow" came back from a 3B as Gage height, then - that press not
-    // registering - as "Graph Discharge, cubic feet per second": the flow,
-    // the one thing ruled out, reported as done. The vocabulary already
-    // knows flow is discharge; it just was never asked.
+    // The request said what it does not want ("the stage rather than the flow").
     const ruledOut = ruledOutBy(goal, target);
     if (ruledOut) {
       if (!correct(`The request says not "${ruledOut}", and "${String(target.label).slice(0, 40)}"`
@@ -9107,10 +7031,7 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
       }
       continue;
     }
-    // A contradicted number is not a judgment call. "30 days" answered with
-    // "7 days" is wrong in a way no amount of insisting makes right, so this
-    // is refused outright rather than questioned once and then honoured -
-    // which is how the wrong radio kept getting pressed.
+    // A contradicted number is refused outright, not questioned.
     if (!numbersAgree) {
       if (!correct(`"${String(target.label).slice(0, 40)}" does not match the number asked for`
         + ` (${askedNums.join(", ")}). Name the control carrying that number.`)) {
@@ -9122,9 +7043,7 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
       const asked40 = String(target.label).slice(0, 40);
       if (queried === null) {
         queried = label;
-        // Where the request's own rare words are. Told only "nothing names
-        // Maps", a 3B asked again for Maps; the Southeast was on the page,
-        // wearing the one word of the request no other control wore.
+        // Point the model at where the request's rare words are.
         const wearingIt = controls.filter((c) => c !== target && matchWords.some((w) =>
           wordMatchesText(w, String(c.label || "").toLowerCase()) === "exact")).slice(0, 3);
         note = `Nothing in the request names "${asked40}".`
@@ -9135,105 +7054,26 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
           + ` If "${asked40}" really is the one, ask for it again.`;
         continue;
       }
-      // Insisting on the same one is a judgment worth honouring. Moving on
-      // to a different control the request also names nothing of is not
-      // judgment, it is wandering - and "select alaska" wandered from Skip
-      // to main content to Select Ada County and set the page to a county
-      // nobody had asked about.
+      // Insisting on the same control is honoured; moving to another unnamed one is
+      // wandering, and ends the run.
       if (queried !== label) {
         return giveUp("the model moved between controls the request does not name");
       }
-      // Insisting is judgment, and judgment is honoured - except where being
-      // wrong costs the page. "click deep to h2o level" meant depth to water
-      // level; the model could not place it, settled on WDFN Home, was
-      // asked, said it again, and we navigated away from the page the
-      // request was about. A checkbox pressed in error is a tick to undo; a
-      // link to somewhere else is the end of the thing being worked on.
-      // Any link, not only one with a real URL behind it. A fragment or a
-      // handler is how a single-page app navigates, so "it is only a #" is
-      // no comfort - the page is gone either way. A switch insisted on is
-      // a tick to undo and is still honoured, which is what keeps a genuine
-      // paraphrase working: "show me the water level" lands on a checkbox
-      // called Graph Gage height and shares not one word with it.
-      /* Except that on a portal, the answer to a paraphrase is always a link.
-       *
-       * This rule was written against "click deep to h2o level", where the
-       * model could not place the request, settled on WDFN Home, and
-       * navigating there would have abandoned the page the question was
-       * about. That reasoning is sound and the rule was still too wide.
-       *
-       * Measured on drought.gov, a page of categories: the model answered
-       * "effects on growing crops" with Agriculture, "effects on people's
-       * wellbeing" with Public Health, "a drought that comes on suddenly"
-       * with Flash Drought, "impact on shipping and barges" with Navigation
-       * and Transportation, "how are the plants doing" with Vegetation. Six
-       * of seven right. One of them was carried out. The other five were
-       * refused for being a link nothing in the request named - which is
-       * what a paraphrase is, and what this whole layer exists to serve.
-       *
-       * So insisting on a link is honoured like insisting on anything else,
-       * and the card says outright that it followed a link the request did
-       * not name. What guards the wrong case is the saying, not the
-       * refusing: somebody who sees "followed Agriculture, which your words
-       * did not name" knows precisely what happened and can go back. Never
-       * moving is not safety when it means never answering.
+      // Insistence is honoured except where being wrong would leave the page: a
+      // link (any link, including # and handlers) ends the work, while a checkbox
+      // pressed in error can be undone.
+      /* Except that on a portal the answer to a paraphrase is usually a link
+       * ("effects on growing crops" is Agriculture), so an insisted link is followed
+       * and the card says it followed a link the request did not name.
        */
-      // Except where the request asked for a state, which a link has none of.
-      //
-      // Letting insistence through cost the one thing refusing was good at.
-      // "Enable the tidal predictions layer" names a layer this page does
-      // not have; refusing was right, and with the rule relaxed the model
-      // insisted on "See water level forecast in NOAA's..." and that got
-      // pressed. Same score on the forty-four, worse behaviour - and nine
-      // of the benchmark's prompts are requests for things that are not
-      // there, where refusing is the whole answer.
-      //
-      // The verb settles it. "Enable", "turn on", "check" ask for something
-      // to be in a state afterwards, and a link cannot be in a state: it
-      // goes somewhere. So a state request insisting on a link is the model
-      // failing to find what was asked for, not paraphrasing it, and is
-      // refused as before. "Effects on growing crops" asks for no state and
-      // Agriculture is a fair reading of it.
-      // No verb check here. This replaced a test for the control being a
-      // link and, without it, fired on every control whenever the request
-      // held a state verb - which refused "select alaska" on a combobox.
-      // The case it was reaching for, a state request landing on a link, is
-      // caught properly further down where link-ness is actually checked,
-      // and caught whether or not the words happen to overlap.
-      //
-      /* And only where the request names nothing better.
-       *
-       * "Select alaska" on a page carrying an Alaska option: a model that
-       * wandered to "Skip to main content" and then settled on "Select Ada
-       * County" would have that second choice honoured as insistence, and
-       * set the page to a county nobody asked about - which is the exact
-       * harm the wandering rule was written for.
-       *
-       * What separates it from "effects on growing crops" landing on
-       * Agriculture is not the insisting, it is the page. There, no control
-       * and no option answers to any word of the request, so the model's
-       * reading is the only reading on offer. Here, alaska is sitting in a
-       * dropdown, so a pick that matches nothing is not a paraphrase - it is
-       * a miss, with the answer visible beside it.
+      // Except where the request asked for a state, which a link cannot hold
+      // (handled below, where link-ness is checked).
+      /* And only where the request names nothing better: with "alaska" sitting in a
+       * dropdown, an unrelated pick is a miss, not a paraphrase.
        */
-      // A value sitting in a list, not a label sharing a word.
-      //
-      // Matching labels too cost the case this whole layer is for: "plot
-      // the water level" should reach Graph Gage height, and those words
-      // also appear in "Graph it Stream water level elevation above NAVD
-      // 1988" - so something matched, the model's pick was refused, and
-      // word-matching had overruled the model's judgment again, which is
-      // the exact thing being fixed here.
-      //
-      // A value is different. "Select alaska" against a dropdown holding
-      // Alaska is not a paraphrase with a rival reading; it is the answer,
-      // written out, in a list, unchosen. A model picking something else
-      // there has missed rather than interpreted.
-      // A span is as unambiguous as a value. "Click last month of data" on a
-      // page carrying a 30 days control: a month is thirty days, the answer
-      // is written out on the page, and a model choosing "Last reading 3"
-      // from twelve identically-named links has missed it rather than read
-      // the request some other way.
+      // A value in a list, or a span a control offers ("last month" is 30 days),
+      // is the written answer; label word overlaps do not count, or word matching
+      // would overrule the model's paraphrase.
       const askedDays = daysInPhrase(goal);
       const somethingMatches = controls.some((c) => {
         if (c === target) return false;
@@ -9243,42 +7083,19 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
           return t && t.length >= 4 && goalWords.some((w) => w === t);
         });
       });
-      // A way in is not a wrong answer. "Click view tabular data" on a page
-      // that keeps it behind Related links: the model presses the
-      // disclosure, looks again, and finds what it was sent for. That first
-      // press names nothing in the request and matches nothing - it is not
-      // meant to - and refusing it stops the run on the threshold of the
-      // thing it was asked for.
+      // A way in (a disclosure) is not a wrong answer.
       const isDoor = !!target.opensPanel;
       if (somethingMatches && !isDoor) {
         return giveUp(`the model chose "${String(target.label).slice(0, 40)}", which the request`
           + " names nothing of, while something here does answer to it");
       }
-      // The step that follows already records `unrelated` when a control
-      // shares no word with the request, and the card already reports that
-      // - "some steps acted on controls your words did not name", with the
-      // step naming which. Nothing further is needed here: what was missing
-      // was permission to act, not a way to describe it.
+      // The step already records `unrelated` and the card reports it.
     }
 
-    // Naming an option is asking for it to be chosen, whatever verb came
-    // with it - "click Alaska" and "select Alaska" mean the same thing about
-    // a dropdown.
-    // Which way a switch is meant to go is in the request, not in the
-    // model's reply. Two things went wrong at once on "click limit by
-    // boundary and click only snow water equivalent": the model answered
-    // {"do":"check","on":false} for a box the request wanted on - it had
-    // echoed the state shown beside the control - and we obeyed, reporting
-    // "already false" as a success. Then it pressed a box that was already
-    // ticked, which unticked it, because a plain click on a checkbox
-    // toggles. Both left the page the opposite of what was asked.
-    //
-    // So the model picks the control and the request decides the state. A
-    // request that plainly says to turn something off still turns it off.
-    // Which of several. The inventory folds repeated rows into one control
-    // with a count, and the model names the control - it has no way to say
-    // "the third one". The request does, and the request decides. A row the
-    // page does not have is said so, not rounded down to the first.
+    // Naming an option is asking for it to be chosen, whatever the verb. The
+    // request, not the model, decides which way a switch goes. Which row of a
+    // folded control is also the request's to say; a row the page lacks is said
+    // so.
     if (target.count > 1) {
       const ord = ordinalIn(goal);
       if (ord && ord.n !== null && ord.n !== 1) {
@@ -9293,30 +7110,11 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
     const wantsOff = /\b(uncheck|untick|turn\s+off|switch\s+off|disable|deselect|remove|clear|hide)\b/i
       .test(goal);
     const isSwitch = /^(checkbox|radio)$/.test(String(target.type || "").toLowerCase());
-    /* A link cannot be turned on.
-     *
-     * "Enable the tidal predictions layer" asks for a layer to be on
-     * afterwards. This page has no such layer, and refusing was the right
-     * answer - it was the right answer until the model's insistence started
-     * being honoured, after which the model settled on "See water level
-     * forecast in NOAA's National Water Prediction System" and that got
-     * pressed. The pick even shares a word, "predictions" against
-     * "Prediction", so nothing about relatedness catches it.
-     *
-     * What catches it is the verb against the control. Enable, turn on,
-     * tick, check all ask for a state to hold afterwards; a link holds no
-     * state, it goes somewhere else. So a state request landing on a link
-     * has not found what it was asked for, however the words line up, and
-     * saying so is better than navigating away and calling it done. Nine of
-     * the benchmark's prompts are requests for things that are not there,
-     * and this is the shape of every one of them.
+    /* A link cannot be turned on: a state request (enable, turn on) landing on a
+     * link has not found what was asked for, however the words line up.
      */
-    // Only the verbs that can mean nothing else. STATE_COMMAND also holds
-    // "select" and "check", and this extension deliberately reads both as a
-    // press when they land on a link - "select GIS Data" and "check Data"
-    // are how people ask for a link by name, and an earlier fix exists
-    // precisely to let those through. Borrowing that list here undid it.
-    // Enable, turn on, tick: those ask for a state and nothing else.
+    // Only verbs that mean a state and nothing else; "select" and "check" on a
+    // link are presses.
     const ONLY_A_STATE = /\b(enable|disable|tick|untick|uncheck|turn\s+(on|off)|switch\s+(on|off))\b/i;
     const goesAway = String(target.tag || target.kind || "").toLowerCase() === "a";
     if (goesAway && ONLY_A_STATE.test(goal) && !optionWanted) {
@@ -9341,9 +7139,7 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
       ? actionToCall("check", target, { ...s, on: !wantsOff })
       : optionWanted
       ? actionToCall("select", target, { ...s, value: optionWanted })
-      // A control named after the value is pressed, whatever verb the model
-      // reached for - asking to "select Satellite" where Satellite is a
-      // button means press it.
+      // A control named after the value is pressed.
       : valueIsTheControl ? actionToCall(
         /^(checkbox|radio)$/.test(String(target.type || "").toLowerCase()) ? "check" : "click",
         target, s)
@@ -9357,40 +7153,18 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
       ? await pickFromOpened(routeGlobal, target, String(call.args.value || "")).then((p) => (p && p.ran) || { ok: false, error: `no "${String(call.args.value || "").slice(0, 30)}" to pick there` })
       : await runVerified(routeGlobal, call);
     const r = (ran && ran.result) || {};
-    // Where the control reports its own before and after, that settles it.
-    // A page signature moves for all sorts of reasons - a re-render, a
-    // timestamp, a lazy image - so "false -> false" and "changed" appeared
-    // on the same line of the same card, which is the card contradicting
-    // itself about the only thing it is there to report.
+    // A control's own before and after settles whether it changed; the page
+    // signature moves for unrelated reasons.
     const moved = typeof r.itChanged === "boolean"
       ? r.itChanged
       : !!(ran && ran.verified && ran.verified.changed);
-    // Whether what it acted on has anything to do with what was asked. Not a
-    // veto - the decision is the model's, and a control can be the right one
-    // under a name that shares no words. But "view related graphs" became a
-    // click on "Related links" and "change time span" became a checkbox
-    // called "30 days", and both were reported as plain successes. A wrong
-    // action nobody is told about is the failure this project keeps meeting;
-    // said out loud it is something a person can judge.
+    // Whether the control relates to the request, reported but not a veto.
     const shares = namesIt;
-    // A control that already holds the state the request asked for is the
-    // request carried out, not a step that failed. "click gage height" on a
-    // page where gage height was already on changed nothing, which read as
-    // the model having got nowhere - so its work was thrown away and the
-    // whole instruction was run a second time through the scorer, which
-    // reached the same conclusion thirty seconds later. Nothing to change is
-    // the answer, and the first run already had it.
-    // Read off the call rather than the model's wording, so a click that
-    // became a state-setting call for a radio is judged the same way a
-    // "check" would be.
+    // A control already in the requested state is the request carried out,
+    // judged from the call (a radio click is a state call).
     const wantedState = call.name === "pageCheck" ? (call.args.on !== false)
       : call.name === "pageSelectOption" ? String(call.args.value || "") : null;
-    // Taken from what the page said before the action, because pageCheck
-    // reports a bare true and carries no before-and-after of its own - only
-    // the manifest tools do that. The inventory this turn was built from
-    // already holds the control's state, so no extra page pass is needed to
-    // know it: a box that was on when the request asked for it on means the
-    // page was already as asked, whatever the click then did.
+    // The state before comes from this turn's inventory.
     const stateBefore = call.name === "pageCheck" ? target.checked
       : call.name === "pageSelectOption" && typeof r.now !== "undefined" ? String(r.now)
       : undefined;
@@ -9420,30 +7194,18 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
           ok: okay, changed: okay && didItMove(seen.ran), label: seen.pressed.label, why: "named by the request, revealed by the step before" });
       }
     }
-    // A condition has one branch, and taking it is the whole request. "if
-    // the West is drier than the Midwest open the West, otherwise open the
-    // Midwest" pressed West and then, asked what next, pressed Compare Two
-    // Weeks - the page left for somewhere nobody asked to go.
+    // A condition has one branch; taking it is the whole request.
     if (conditionalGoal && ran.ok !== false && (moved || satisfied) && r.opened !== true) {
       return { ok: true, answer: null, history, steps: history.length,
         tookMs: Date.now() - began, said: lastSaid };
     }
-    // Opening a chooser is half of choosing. The model named the dropdown -
-    // {"why":"selecting Alaska","name":"Select a state","do":"click"} - which
-    // is right, and clicking one only opens it, so the run needed a second
-    // decision to pick Alaska and had no time left for one. A person clicks
-    // the dropdown and then the value; the value is in the request already.
-    //
-    // Only what the request itself names, and only one of them: this is
-    // reading the words that were typed, not choosing on their behalf.
+    // Opening a chooser is half of choosing: pick the value the request names
+    // (only one) from what opened.
     if (r.opened === true) {
       const after = await readInventory();
       if (after.ok) {
         const fresh = controlsForModel(after.result);
-        // What the request said, and what the model said it wanted. Asked
-        // to select Alaska the value may be in either - "select alaska" has
-        // it, and so does {"value":"Alaska"} - and both are the words of the
-        // person or the planner rather than a guess of ours.
+        // The value from the request or the model's own value field.
         const saidFlat = `${flatLabel(goal)} ${flatLabel(s.value || "")}`.trim();
         const inside = fresh.filter((c) => {
           if (controls.some((old) => old.selector === c.selector)) return false;
@@ -9474,46 +7236,26 @@ async function runModelAgent(routeGlobal, goal, { maxSteps = 6, budgetMs = null,
       }
     }
 
-    // One clause, and the thing it named has been done and the page's own
-    // before and after says so: there is nothing left to decide, so the turn
-    // that would ask is not spent. That turn was being spent only for the
-    // model to repeat itself and the guard above to stop it - two turns of a
-    // 3B model to do one thing, and on this hardware a turn is fifteen
-    // seconds of somebody waiting.
-    // Or the request named it and the press went through. "zoom in twice,
-    // then open the layers panel" pressed View Layers - the panel opened, but
-    // nothing the page fingerprint watches moved - so the turn was spent
-    // anyway, and the model, asked what next, pressed Close map panel.
-    // Nothing changing is not nothing happening; a press of the thing asked
-    // for is the end of a one-step request.
+    // One clause, done and confirmed by the page: no further turn. Likewise a
+    // press of the named control with no measurable change.
     const lastStep = history[history.length - 1];
     const namedPress = lastStep && lastStep.ok !== false && !lastStep.unrelated && ran.ok !== false;
     if (!mayHaveMore && (moved || satisfied || namedPress) && !lastStep.unrelated) {
-      // Ended on a press nothing measurable followed: done, and said to be
-      // unconfirmed rather than reported as a change it cannot vouch for.
+      // Done on an unmeasurable press: marked unconfirmed.
       const quiet = !moved && !satisfied;
       if (quiet) lastStep.unconfirmed = true;
       return { ok: true, answer: null, history, steps: history.length, unconfirmed: quiet || undefined,
         tookMs: Date.now() - began, said: lastSaid };
     }
-    // The page it acts on next is the page it just changed, so the reading is
-    // taken fresh rather than carried over.
+    // The next turn reads the changed page fresh.
     observation = null;
   }
   return { ok: true, answer: null, history, steps: history.length, ranOut: true,
     tookMs: Date.now() - began, said: lastSaid };
 }
 
-// One action, one tool call. The model says what it wants done; which tool
-// that is depends on the control, not on the wording of the request.
-// Can this control do that at all? A model will ask to check a link or type
-// into a button, and the old code obliged - "check Related links" ran a
-// pageCheck against an anchor and reported that the page changed, which is
-// the confidently-wrong answer this whole project exists to avoid, arriving
-// from the model instead of the scorer this time.
-//
-// The page's own markup settles it, so it is settled here rather than asked
-// of the model, which at this size will not hold a rule it is merely told.
+// actionFits: can this control do that at all? Decided from the markup, not
+// asked of the model (no checking a link, no typing into a button).
 function actionFits(act, control) {
   const type = String(control.type || "").toLowerCase();
   const kind = String(control.kind || "").toLowerCase();
@@ -9527,8 +7269,7 @@ function actionFits(act, control) {
   return true;
 }
 
-// The call carries the name it was meant for, so a press whose address went
-// stale can be found again by name (runVerified).
+// The call carries its control's name, so a stale selector can be found again.
 function actionToCall(act, control, s) {
   const call = actionToCallBare(act, control, s);
   if (call && control && control.label) call.label = String(control.label);
@@ -9537,18 +7278,8 @@ function actionToCall(act, control, s) {
 function actionToCallBare(act, control, s) {
   const sel = control.selector;
   if (act === "click") {
-    // A radio is not something you press, it is something you choose.
-    // Clicking the one already selected cannot change anything, so "click
-    // location id - ascending" on a page already sorted that way looked
-    // like an action that did nothing, and the run ended reporting that the
-    // model had planned nothing - for a request the page had already
-    // carried out. Asking for the state instead gets the control's own
-    // before and after, which is the difference between "already so" and
-    // "the click did not land".
-    //
-    // Radios only. A checkbox can mean toggle when someone says click, and
-    // a click that turns something off is a real outcome; a radio has no
-    // such second meaning.
+    // A radio is chosen, not clicked: asking for the state gets its before and
+    // after. Radios only; a checkbox click may legitimately turn it off.
     if (String(control.type || "").toLowerCase() === "radio") {
       return { name: "pageCheck", args: { selector: sel, on: true } };
     }
@@ -9558,8 +7289,7 @@ function actionToCallBare(act, control, s) {
   if (act === "type") return { name: "pageFill", args: { selector: sel, text: String(s.value ?? "") } };
   if (act === "select") {
     const options = control.options || [];
-    // Punctuation aside: "Last Record Update Newest" is the option written
-    // "Last Record Update (Newest)".
+    // Punctuation aside ("Last Record Update (Newest)").
     const bare = (t) => spelledUnits(String(t ?? "")).toLowerCase().replace(/[^a-z0-9.]+/g, " ").replace(/\b(years|hours|weeks|months|minutes|seconds|days)\b/g, (u) => u.slice(0, -1)).trim();
     const want = bare(s.value);
     const hit = want ? (options.find((o) => bare(o.text || o.value) === want)
@@ -9570,19 +7300,10 @@ function actionToCallBare(act, control, s) {
   return null;
 }
 
-/* The data a page downloaded for its charts, as lines a reader can answer from.
- *
- * Three readers built this the same way - "name: N readings, lo to hi,
- * latest x, mean y" - and appended it after the page's text, which was then
- * cut to 2,200 characters. On a page with any text at all the data was cut
- * off before the model saw it. And what survived said "latest 2.71" with no
- * unit and no time, so "when was the latest reading taken" and "is it
- * provisional" could not be answered from it however good the model was.
- *
- * Now: every series with its unit, its status, and the time of its latest,
- * highest and lowest readings; the small facts fetched beside it (flood
- * stages); the series the question names first; and the block goes in front
- * of the page text, so trimming the page never trims the data.
+/* The data a page downloaded for its charts, as lines a reader can answer
+ * from: each series with its unit, status and the times of its latest, high
+ * and low readings; related facts (flood stages); the series the question
+ * names first; placed before the page text so trimming never cuts it.
  */
 const seriesHaystack = (sr) => [sr.name, sr.from, sr.unit, sr.quantity]
   .filter(Boolean).join(" ").toLowerCase();
@@ -9606,8 +7327,7 @@ function seriesLine(sr) {
     .filter(Boolean).filter((x, i, a) => a.indexOf(x) === i).join(" ") || "series";
   const what = [sr.quantity, sr.unit].filter(Boolean).join(", ");
   const parts = [
-    // "Taken", because that is how it is asked: "when was it taken" was
-    // answered with the value alone while the time sat on the same line.
+    // "taken", since that is how the time is asked about.
     `latest reading ${sr.last}${u}${sr.lastAt ? `, taken ${whenLocal(sr.lastAt)}` : ""}${sr.status ? ` (${sr.status})` : ""}`,
     `highest ${sr.max}${u}${at(sr.maxAt)}`,
     `lowest ${sr.min}${u}${at(sr.minAt)}`,
@@ -9619,17 +7339,9 @@ function seriesLine(sr) {
   return `${label}${what ? ` (${what})` : ""}, ${sr.count} readings: ${parts.join("; ")}`;
 }
 
-/* What the question asks of the data, answered here in a sentence.
- *
- * Measured on waterdata.usgs.gov with Llama 3.2 3B: given every statistic
- * of the week's gage height and the flood stages beside them, it answered
- * "2.71 ft" - the first number it saw - to the latest reading, to its
- * approval status, to the distance below flood stage, and "2.80 ft" to the
- * height of minor flood stage, which the data said was 10. More facts made
- * it worse, not better. Picking the statistic and doing the subtraction are
- * not what a small model does reliably, and the page's own data already
- * holds the answer, so the sentence is written here and the model restates
- * it. It still has the whole block below for anything this does not cover.
+/* What the question asks of the data, answered here in a sentence (latest
+ * reading, distance to flood stage...): small models pick the wrong statistic
+ * or subtract badly. The model still gets the whole block.
  */
 const DATA_ASKS = [
   ["stage", /\bflood(ing)?\b|\b(action|minor|moderate|major)\s+stage\b/i],
@@ -9651,9 +7363,7 @@ function dataAnswerFor(goal, series, stageLines) {
   const when = (iso) => whenLocal(iso) || "an unrecorded time";
   const out = [];
   if (asks.includes("stage") && stageLines.length) {
-    // The stage named, where one is. Plain "flood stage" is the minor one -
-    // that is what the National Weather Service means by it - and listing
-    // all four turned a one-number answer into a paragraph.
+    // The stage named; plain "flood stage" is minor, as NWS uses it.
     const named = /\b(action|minor|moderate|major)\b/i.exec(goal);
     const parts = stageLines[0].parts;
     const want = named ? named[1].toLowerCase() : /\bflood\s+stage\b/i.test(goal) ? "minor" : null;
@@ -9679,8 +7389,7 @@ function dataAnswerFor(goal, series, stageLines) {
   return out.length ? out.join(" ") : null;
 }
 
-// Facts shaped like <quantity>.stages.<name> = number, with <quantity>.units
-// beside them, matched to the series measured in the same unit.
+// Facts shaped <quantity>.stages.<name> = number, matched by unit.
 function stageDistances(facts, series) {
   const groups = new Map();
   for (const x of facts) {
@@ -9711,31 +7420,15 @@ function stageDistances(facts, series) {
   return out;
 }
 
-// The page's own sentences that bear on the question. The general summary
-// is the same whatever is asked - tables and readouts - and on a USGS
-// monitoring location the datum, the reservoirs that affect low flow, the
-// note on turbidity above 1,000 FNU and the number of data types are all in
-// prose the summary never reached: questions no model could answer because
-// none was shown the sentence that answers it.
-/* Two questions a page answers in its own words, settled without a model.
- *
- * "What does RISE stand for" on a page headed "Reclamation Information
- * Sharing Environment (RISE)": a 3B said the page did not answer and
- * pressed RISE. The name is spelt out where the letters are the initials
- * of the words beside them.
- *
- * "How many records are in the catalog" on a page saying "1107 records
- * found": a 3B said the page did not answer and pressed Catalog. A count
- * the page states once, as a number before the question's own noun, is the
- * answer - where the rest of the question is the page itself ("in the
- * catalog" on the catalog). A count of something narrower ("how many dams
- * in Texas have hydropower") is left to the reader.
+// The page's own sentences that bear on the question, since the general
+// summary misses facts written in prose.
+/* Two questions answered from the page's own words without a model: what an
+ * acronym stands for (words whose initials it is), and a count the page
+ * states once before the question's noun, when the rest of the question is
+ * the page itself.
  */
 const STANDS_FOR = /^\s*(?:please\s+)?(?:tell\s+me\s+)?what\s+(?:does|do|is)\s+(?:the\s+)?(?:acronym\s+|abbreviation\s+|name\s+)?["'\u201c]?([a-z][a-z0-9&]{1,11})["'\u201d]?\s+(?:stand\s+for|short\s+for|mean|abbreviate)\b/i;
-// "What is the water quality portal": the page's own definition, where it
-// writes one - "The Water Quality Portal (WQP) is the premiere source..." -
-// over a banner that merely mentions it. Only a sentence that opens with the
-// thing asked about and says what it is.
+// "What is X": a sentence opening with X that says what it is.
 const WHAT_IS_DEF = /^\s*(?:please\s+)?(?:tell\s+me\s+)?what\s+(?:is|are)\s+(?:the\s+|a\s+|an\s+)?([a-z][a-z0-9&' -]{2,60}?)\s*\??\s*$/i;
 function definitionIn(subject, text) {
   const words = String(subject).toLowerCase().split(/[^a-z0-9&']+/).filter(Boolean);
@@ -9799,14 +7492,12 @@ function answerInPageWords(goal, read, passages) {
   const here = new Set(["are", "is", "were", "was", "there", "in", "on", "the", "this", "that", "these", "page", "site", "website", "here", "listed", "shown", "found", "match", "matching", "total", "all", "of", "showing", "displayed", "available", "returned", "results", "result", "currently", "now", "right", "does", "do", "have", "has", "it", "list", "table", "show", "contain", "contains", "include", "includes", "we", "i", "see", "can"]);
   const own = `${r.title || ""} ${(r.headings || []).join(" ")} ${String(r.text || "").slice(0, 400)}`.toLowerCase();
   const rest = String(hm[2] || "").toLowerCase().split(/[^a-z0-9]+/).filter((w) => w && !here.has(w));
-  // The rest of the question is the page itself, or is said beside the
-  // count: "Overall condition of 4 waterbodies in the ... watershed".
+  // The rest of the question is the page itself, or said beside the count.
   const pageWide = rest.every((w) => wordMatchesText(w, own));
   const besideIt = (at) => rest.every((w) => wordMatchesText(w, text.slice(Math.max(0, at - 120), at + 160).toLowerCase()));
   const esc = stem.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const re = new RegExp(`(?:^|[^\\d.,])(\\d{1,3}(?:,\\d{3})+|\\d+)\\s+(?:total\\s+|matching\\s+)?(${esc}(?:s|es)?|${noun})\\b((?:\\s+(?:found|listed|shown|total|available|matched|returned))?)`, "gi");
-  // A pager's total: "1 - 100 of 1701 items" is 1701, and "100 items per
-  // page" is how many show at a time.
+  // A pager's total: "1 - 100 of 1701 items" is 1701.
   const ofRe = new RegExp(`\\bof\\s+(\\d{1,3}(?:,\\d{3})+|\\d+)\\s+(?:total\\s+)?(${esc}(?:s|es)?|${noun})\\b`, "gi");
   const totals = [...text.matchAll(ofRe)].filter((t) => pageWide || besideIt(t.index));
   if (totals.length && new Set(totals.map((t) => t[1].replace(/,/g, ""))).size === 1) return `The page says ${totals[0][1]} ${totals[0][2]} in all.`;
@@ -9821,10 +7512,8 @@ function answerInPageWords(goal, read, passages) {
   return ns.size === 1 ? `The page says ${hits[0].said}.` : null;
 }
 
-/* "What was the average temperature in september 2026", "what rank did
- * september 2006 get": a table's row named by its own words and a column by
- * its header. A 3B handed the table answered 81.36°F and 129 - other rows,
- * other columns. One row and one column, or nothing: ties go to the reader.
+/* A table cell: a row named by its own words and a column by its header. One
+ * of each or nothing; ties go to the reader.
  */
 const CELL_STOP = new Set(["the", "a", "an", "of", "in", "on", "for", "to", "at", "by", "and", "or", "out", "per", "what", "was", "is", "were", "did", "does", "get", "got", "value", "number"]);
 function answerFromTableCell(goal, tables) {
@@ -9837,8 +7526,8 @@ function answerFromTableCell(goal, tables) {
     const cols = (table.columns || []).map((c) => String(c || ""));
     if (cols.length < 2) continue;
     const rows = (table.rows || []).filter((r) => Array.isArray(r));
-    // The row: a cell whose whole text is in the question, distinctive enough
-    // to be a name - two words, or a word with a number in it.
+    // The row: a cell whose whole text is in the question, two words or one with
+    // a number.
     const named = [];
     for (const r of rows) {
       r.forEach((cell, i) => {
@@ -9848,9 +7537,7 @@ function answerFromTableCell(goal, tables) {
           named.push({ r, i, len: f.length });
           return;
         }
-        // A row's own name in the first column, before whatever the cell adds -
-        // a footnote mark, "as of 2026-10-20": "Amistad 2 as of ..." is
-        // Amistad. One word only where it is a word of its own, "Abilene".
+        // A row's name in the first column, before footnotes and "as of ...".
         if (i !== 0) return;
         const ws = f.split(" ");
         for (let k = ws.length - 1; k >= 1; k--) {
@@ -9889,21 +7576,12 @@ async function passagesFor(question) {
   return ["More of what this page says that bears on the question:", ...passages.map((p) => `- ${p}`)].join("\n");
 }
 
-/* What a reader is shown, in order, inside one budget.
- *
- * The charted data first, but only when the question is about it - shown to
- * a question about something else, it was what a 3B answered from: "how far
- * back do the peak measurements go" got the week's high, "which data types
- * have been discontinued" got the series' own label. Then the page's own
- * structured summary - its tables, readouts and label/value pairs - and then
- * the passages. Passages ahead of the summary cost a right answer: "what
- * county is this gauge in" was answered Fairfax, from "8 mi east of Langley,
- * Fairfax County", over the location table's "County: Montgomery County".
+/* What a reader is shown, in order, in one budget: the chart data when the
+ * question is about it, then the page's structured summary, then passages.
  */
 function composeObservation(summary, passages, data, cap) {
   const body = summary && summary !== "nothing readable" ? String(summary) : null;
-  // And whenever the page has nothing else to read: a canvas chart is the
-  // whole of such a page, and its data the only account of what it shows.
+  // Also when the page has nothing else to read (a canvas chart).
   const head = data && data.text && (data.about || !body) ? data.text : null;
   let room = cap - (head ? head.length + 1 : 0);
   // The passages keep up to half of what is left, the summary the rest.
@@ -9922,9 +7600,7 @@ async function pageDataLines(goal, { budget = 900 } = {}) {
   const facts = (f.ok && f.result && f.result.facts) || [];
   if (!series.length && !facts.length) return { text: null, series, facts };
 
-  // The series the question names first (a caller that just pressed a
-  // control passes its label in with the question); the longest first
-  // among equals.
+  // The series the question names first, then the longest.
   const words = meaningfulWords(goal).filter((w) => w.length > 2);
   const score = (sr) => words.filter((w) => wordMatchesText(w, seriesHaystack(sr))).length;
   const ranked = series.map((sr) => ({ sr, n: score(sr) }))
@@ -9944,10 +7620,7 @@ async function pageDataLines(goal, { budget = 900 } = {}) {
     if (!byFeed.has(x.from)) byFeed.set(x.from, []);
     byFeed.get(x.from).push(`${x.path} ${x.value}`);
   }
-  // How far the latest reading is from each stage, worked out here. "How far
-  // is the river below flood stage" was answered "2.71 ft" - the reading,
-  // not the distance - with the stages two lines below it. Subtracting is
-  // not what a 3B model does reliably, and it does not have to.
+  // Distance from the latest reading to each stage, worked out here.
   const stages = stageDistances(facts, ranked);
   for (const { line } of stages) {
     if (used + line.length > budget) break;
@@ -9964,50 +7637,30 @@ async function pageDataLines(goal, { budget = 900 } = {}) {
     lines.push(line);
     used += line.length;
   }
-  // Whether the data is what the question is about: it names what a series
-  // measures, or it asks about flood stage and the page fetched the stages.
-  // Only then is an answer
-  // worked out from it, and only then does the data go first. Without this
-  // guard "how far back do the peak measurements go" was handed "the highest
-  // was 2.91 ft" - "peak" is a word for highest - and the model repeated it,
-  // and "which data types have been discontinued" was answered with the
-  // series' own label, the first line it was shown.
-  // Or it asks about "the data", "the chart", "the graph" outright - which
-  // "explain what the data is saying" does, on a page whose chart is the
-  // whole of it - and "which data types" does not.
+  // Whether the data is what the question is about: it names a series, asks
+  // about flood stage, or asks about "the data" or "the chart" outright.
   const named = !!(ranked.length && score(ranked[0]) > 0);
   const stageAsked = !!(stages.length && DATA_ASKS[0][1].test(goal));
   const theChart = /\bthe\s+(?:data|chart|graph|plot|hydrograph|readings|numbers|values|series|trend)\b/i.test(goal);
   const about = named || stageAsked || theChart;
   const answer = about ? dataAnswerFor(goal, ranked, stages) : null;
   if (answer) lines.unshift(`Answer from this page's data: ${answer}`);
-  // Without the model only where the question names the series or the
-  // stages: "the data" alone does not say which series it means.
+  // Answered without a model only when the series or stages are named.
   const direct = !!answer && (named || stageAsked);
   return { text: lines.length > (answer ? 2 : 1) ? lines.join("\n") : null, series: ranked, facts, answer, direct, about };
 }
 
-// The page, short enough to put in front of a small model. Values and table
-// rows, not prose: the model needs what the page says, not how it says it.
+// The page, short enough for a small model: values and table rows, not prose.
 function summariseForModel(read) {
   if (!read) return "nothing readable";
   // The table first, and nothing it already says is said again.
-  //
-  // A page whose content is a table had that table described three times
-  // over - once as label/value pairs, once as a run of labelled numbers, and
-  // once as itself. Three renderings of one set of numbers, and prefill is
-  // the slowest part of a request by a wide margin, so it was paying three
-  // times for the page and leaving less room inside the same budget for the
-  // page to be shown in full.
   const nums = (t) => (String(t).match(/-?\d+(?:\.\d+)?/g) || []);
   const flat = (t) => String(t || "").toLowerCase().replace(/[^a-z0-9.]+/g, " ").trim();
   const tableLines = [];
   const inTable = new Set();
   const tableWords = new Set();
-  // The same content with every separator taken out. A table scraped as one
-  // run of text - "DateDischarge 2026-09-2048202026-09-222260" - is the table
-  // and nothing else, but squashing it together invents figures the table
-  // does not carry, so neither the numbers nor the words catch it.
+  // A table scraped as one run of text is caught by comparing without
+  // separators.
   const squash = (t) => String(t || "").toLowerCase().replace(/[^a-z0-9]/g, "");
   let tableSquashed = "";
   for (const t of (read.tables || []).slice(0, 2)) {
@@ -10016,11 +7669,7 @@ function summariseForModel(read) {
       if (flat(c)) tableWords.add(flat(c));
       tableSquashed += squash(c);
     }
-    // Twelve rows, each cell cut to what identifies it. Six was too few to
-    // answer "what does this monitoring location measure" - the gauge's
-    // table lists nineteen data types and the answer named three - and the
-    // full cells (a turbidity sensor is described in 150 characters) would
-    // have pushed the page's latest readings out of the budget after them.
+    // Twelve rows, each cell cut to 56 characters.
     for (const row of (t.rows || []).slice(0, 12)) {
       tableLines.push(`  ${row.map((cell) => String(cell).slice(0, 56)).join(" | ")}`);
       for (const cell of row) {
@@ -10030,15 +7679,11 @@ function summariseForModel(read) {
       }
     }
   }
-  // Said already if every number in it is one the table carries. Judged on
-  // the numbers rather than the words, because the duplicate renderings
-  // reword freely and none of them reword the figures - which are the part
-  // worth not repeating.
+  // A line is already said if every number in it is in the table.
   const saidAlready = (text) => {
     const ns = nums(text);
     if (ns.length > 0 && ns.every((n) => inTable.has(n))) return true;
-    // No figures in it at all: the column headers restated as a pair. Judged
-    // on the words instead, and only where every word of it is the table's.
+    // A line with no numbers: already said if every word is the table's.
     const ws = flat(text).split(" ").filter(Boolean);
     if (ws.length > 0 && ws.every((w) => tableWords.has(w))) return true;
     const sq = squash(text);
@@ -10050,34 +7695,19 @@ function summariseForModel(read) {
     const line = `${p.label}: ${p.value}`;
     if (!saidAlready(line)) bits.push(line);
   }
-  // The page's own readouts - the things it marks up as a value, a reading,
-  // a statistic. These were being collected and then dropped on the floor
-  // here, so a page whose whole content is six big numbers in <output>
-  // elements was summarised as having nothing in it.
+  // The page's readouts (values, readings, statistics).
   for (const r of (read.readouts || []).slice(0, 12)) {
     const line = r.label ? `${r.label}: ${r.text}` : String(r.text || "");
     if (line.trim() && !saidAlready(line)) bits.push(line.slice(0, 110));
   }
   for (const n of (read.labelledNumbers || []).slice(0, 10)) {
-    // Judged whole, then cut. Cutting first mangled the last figure into one
-    // the table does not carry, so a line made entirely of the table's own
-    // numbers survived the check that exists to remove it.
+    // Judged whole, then cut.
     if (saidAlready(n.text)) continue;
-    // Long enough to carry the whole reading. Sixty characters cut "Latest
-    // value 3.12 ft Provisional Sep 25, 2026 11:50:00 AM EDT" in half, and
-    // half a reading is worse than none - the model quotes it as though it
-    // were the whole thing.
+    // Long enough for a whole reading with its date.
     bits.push(String(n.text).slice(0, 110));
   }
-  /* What the charts say.
-   *
-   * readChartText has been pulling axis labels, titles and per-point aria
-   * values out of every SVG on the page since it was written, and not one
-   * of them ever reached the model: this summarised tables, pairs and
-   * labelled numbers and stopped. So "explain this chart" was answered from
-   * the page's prose, by a model that had never been shown the chart - and
-   * where the chart was a canvas, nothing said so either, which is the one
-   * case where the honest answer is that it cannot be read at all.
+  /* What the charts say: axis labels, titles and per-point values from SVG
+   * charts; a canvas chart is said to be unreadable.
    */
   const charts = (read.chart && read.chart.svgCharts) || [];
   for (const c of charts.slice(0, 2)) {
@@ -10090,43 +7720,24 @@ function summariseForModel(read) {
     if (labels.length && !points.length) bits.push(`chart labels: ${labels.join(" | ")}`.slice(0, 300));
   }
   for (const items of ((read.chart && read.chart.legends) || []).slice(0, 2)) bits.push(`legend: ${items.join(" | ")}`.slice(0, 200));
-  // The page's own words, where it yielded no structured data at all. Judged
-  // before the note is added, not after: the note is an explanation of the
-  // emptiness rather than a filling of it, and counting it as content meant
-  // a canvas page - the exact case the note exists for - lost the heading
-  // that said what the picture was of.
+  // The page's own text where it yielded nothing structured, judged before the
+  // note is added.
   if (!bits.length && read.text) bits.push(String(read.text).slice(0, 400));
 
-  // Said rather than left as an absence. A page that paints its data onto a
-  // canvas, or states it as a map, is not a page with no data, and the
-  // difference is the part worth telling somebody - it is what sends them to
-  // the download instead.
+  // Said rather than left blank: a canvas or a map is not a page without data.
   if (read.note) bits.push(String(read.note).slice(0, 200));
-  // Wider than it was. The reading prompt is about sixty tokens of
-  // scaffolding and the rest is this, so what fits here is very nearly the
-  // whole of what a question gets answered from - and prefill measured on
-  // the machine this runs on is the cheap half of a turn.
-  // A map's scale bar is the map, not the page's content. water.noaa.gov's
-  // "300 mi" reached the reader as a line of its own, and asked what the
-  // update notice said, a 3B built "300 miles of water levels have changed"
-  // out of it. A line that is a distance and nothing else is dropped.
+  // A line that is only a distance (a map's scale bar) is dropped.
   const SCALE_ONLY = /^\s*\d[\d,.]*\s*(?:mi|km|m|ft|yd|nm|miles?|kilomet(?:er|re)s?|meters?|feet)\s*$/i;
   return bits.filter((b) => !SCALE_ONLY.test(String(b))).join("\n").slice(0, 2200);
 }
 
 async function pursueGoal(routeGlobal, instruction, { maxSteps = 4, avoid = [] } = {}) {
   const steps = [];
-  // Controls a caller has already tried. Without this the loop re-plans from
-  // scratch, picks the same best match, and presses it a second time - which
-  // on a toggle undoes the first press and on a link means two navigations.
+  // Controls a caller already tried, so a toggle is not pressed twice.
   const actedOn = new Set(avoid.filter(Boolean));
-  // And by name: a press that re-renders the list gives the same control a
-  // new selector, and "turn on flood maps" pressed Flood Maps twice - which
-  // on a layer is on, then off.
+  // And by name, since a re-render changes the selector.
   const actedKeys = new Set();
-  // Less what kind of thing it is: "add the groundwater wells layer" turned
-  // Groundwater Wells on and then went looking through every other section
-  // for the "layer" still unaccounted for.
+  // Kind words ("layer") are not the subject.
   const subjectOf = (words) => words.filter((w) =>
     w.length > 2 && !verbFamily(w) && !CONTROL_VERB.test(w) && !/^(?:layers?|overlays?|button|checkbox)$/.test(w));
 
@@ -10141,51 +7752,29 @@ async function pursueGoal(routeGlobal, instruction, { maxSteps = 4, avoid = [] }
     const inv = await readInventory();
     if (!inv.ok) break;
     const all = (inv.result && inv.result.controls) || [];
-    // A link is never the answer to "enable". water.noaa.gov repeats its
-    // layer names in the navbar, so the loop - striking off each control that
-    // moved nothing and taking the next - worked its way through "Flood
-    // Inundation Mapping (FIM)" and "Flood Inundation Mapping" and left the
-    // site altogether. Pressing a link is not a step towards switching
-    // something on; it is the end of the page the instruction was about.
-    //
-    // Only plain links. A link carrying role="button" is a button as far as
-    // the page is concerned, and is recorded as one.
-    // A link that goes nowhere is a button: City-FIDAP's layers are <a>
-    // with no destination, and "turn on flood maps" could not press one.
-    // Not a container: a "control" whose name is a paragraph is the app's
-    // wrapper - City-FIDAP's #app, pressed for holding the word flood.
+    // Candidates: no plain link (pressing one leaves the page, never switching
+    // anything on), though a link with role=button or no destination is a
+    // button; no container whose name is a paragraph.
     const controls = all.filter((c) => !actedOn.has(c.selector) && !actedKeys.has(controlKey(c))
       && String(c.label || "").length <= 100
       && !(stateCommand && c.tag === "a" && c.kind === "a" && (navigatesAway(c) || c.opensPanel))
-      // A step through time is not a window of it: "go to the previous day"
-      // pressed an animation's One Day for sharing the word day.
+      // A step through time is not a time window ("previous day" vs "One Day").
       && !(A_STEP_IN_TIME.test(instruction) && setsATimeWindow(String(c.label || "").replace(/\s*\([^()]*\)\s*$/, ""))));
 
-
     const plan = planGenericTool(instruction, { ...inv.result, controls });
-    // An ambiguous plan is not an empty one. Live on water.noaa.gov the loop
-    // went straight to door-hunting on its first move, because "Flood
-    // Inundation" the accordion and "Flood Inundation Mapping" the navbar
-    // link are a genuine tie by label - and a tie carries candidates but no
-    // calls, which read here as "nothing on this page matches".
-    //
-    // Asking is the outer path's job. In here the whole method is to act and
-    // check: try the best of them, and if it moves nothing the next pass
-    // strikes it off and takes the next. That settles a tie better than any
-    // amount of scoring, and it is the reason this loop exists.
+    // A tie is not an empty plan: try the best, and if it moves nothing the next
+    // pass strikes it off and takes the next.
     let call = plan && plan.calls && plan.calls[0];
     let ambiguousPick = null;
     if (!call && plan && plan.ambiguous && plan.ambiguous.length) {
-      // Not a section header: "open public transit" pressed Public Services
-      // for sharing "public". Sections are tried below, and shut again.
+      // Not a section header; sections are tried below, and shut again.
       ambiguousPick = plan.ambiguous.find((c) => c.call && !actedOn.has(c.selector)
         && (!c.opensPanel || wholeNamedAmong(instruction, [{ label: c.label, kind: "button" }]))) || null;
       if (ambiguousPick) call = ambiguousPick.call;
     }
 
-    // The scorer wants every word placed, and "show the buildings layer"
-    // has one - layer - that no control carries. A control the request
-    // names completely, showing now, is the answer whatever the leftovers.
+    // A control the request names completely, showing now, is the answer even
+    // with leftover words.
     if (!call) {
       const doorsHere = new Set(steps.filter((st) => st.did === "opened").map((st) => String(st.label || "").toLowerCase().trim()));
       const whole = wholeNamedAmong(instruction, controls.filter((c) => !c.hidden && !c.opensPanel
@@ -10205,39 +7794,18 @@ async function pursueGoal(routeGlobal, instruction, { maxSteps = 4, avoid = [] }
         steps.push({ did: "closed", label: openSection.label });
         openSection = null;
       }
-      // Nothing matches as the page stands. Something may open onto it - and
-      // the door worth trying is the one named after what was asked for, not
-      // whichever comes first.
+      // Nothing matches: try a door named after what was asked for.
       const doors = await invokeOnActiveTab("disclosures", [{ match: instruction }])
         .catch(() => ({ ok: false }));
-      // Only a door named after what was asked for. With the layer panel
-      // already open and nothing inside it matching, this went on to press
-      // "Shortcuts" and then "Forecasts and Outlooks" - neither of which has
-      // anything to do with flood inundation, both revealing nothing, both
-      // real presses on somebody's page. A door that shares no word with the
-      // instruction is not a lead; it is just the next thing in a list.
-      // Related, or named for holding controls - "Layers", "Filters". Not
-      // merely collapsed. Asked for "the tidal predictions calibrator",
-      // which does not exist, this pressed "Other water data resources" and
-      // "Show these data types" three times each: both were "related"
-      // through the "the" inside "Other" and "these", because relatedness
-      // was a substring match on any word over two letters. That is fixed
-      // where it lives, in the page bundle, with whole words and the small
-      // ones dropped. A generic door is still worth a look, because a panel
-      // built with {#if open} does not exist until it is pressed and the
-      // control inside it was never in any inventory.
+      // Only a door related to the request by whole words, or named for holding
+      // controls ("Layers", "Filters"), since some panels do not exist until opened.
       const listed = (doors.ok && doors.result && doors.result.disclosures) || [];
-      // Nor one already pressed by name this request, at whatever address:
-      // an item pressed from behind its menu is listed again once the menu
-      // shows it, and a second press is its undo.
+      // Nor one already pressed by name this request.
       const flatD = (t) => String(t || "").toLowerCase().replace(/\s*\([^()]*\)\s*$/, "").replace(/[^a-z0-9]+/g, " ").trim();
       const pressedByName = (d) => !!(activeAsk && activeAsk.pressed && activeAsk.pressed.has(`l:${flatD(d.label)}`));
       const fresh = (d) => !actedOn.has(d.selector) && !doorsOpenedThisAsk.has(d.selector) && !pressedByName(d);
-      // Then a run of chevron sections, one at a time: City-FIDAP's sidebar
-      // names "Weather & Environment", not the Flood Maps inside it.
-      // Where a run of sections hides it, the one holding its name whole
-      // is found first - looked into and shut again - rather than each
-      // opened in turn until the step budget runs out two levels short.
+      // Then chevron sections one at a time; the one holding the name whole is
+      // found first, looked into and shut again.
       const subjectNow = subjectOf(meaningfulWords(instruction));
       if (!lookedElsewhere && subjectNow.length && listed.some((d) => d.section && fresh(d))) {
         lookedElsewhere = true;
@@ -10256,64 +7824,41 @@ async function pursueGoal(routeGlobal, instruction, { maxSteps = 4, avoid = [] }
       }
       const door = listed.find((d) => (d.related || d.generic) && fresh(d)) || listed.find((d) => d.section && fresh(d));
       if (!door) break;
-      // A section is shut again if it held nothing, related by a word or not:
-      // "public transit" is not under Public Services. Each one tried earns a
-      // step, so a sidebar of five can be looked through, and no more than eight.
+      // A section that held nothing is shut again. Each one tried earns a step, up
+      // to eight.
       if (door.section && !door.generic) { openSection = door; maxSteps = Math.min(maxSteps + 1, 8); }
       actedOn.add(door.selector);
       doorsOpenedThisAsk.add(door.selector);
       const opened = await invokeOnActiveTab("openDisclosure", [door.selector]).catch(() => null);
       forgetPageTools();
-      // One that was open already is not this search's to shut again: the
-      // person opened it, and "select buildings" closed Infrastructure for
-      // not holding a second Buildings.
+      // A section the person had open is left open.
       if (opened && opened.ok && opened.result && opened.result.alreadyOpen && openSection === door) openSection = null;
       const appeared = (opened && opened.ok && opened.result.appeared) || 0;
       steps.push({ did: "opened", label: door.label, appeared });
-      // Opened the very thing that was asked for, and found it empty. On
-      // water.noaa.gov the Flood Inundation panel expands - aria-expanded
-      // goes true, the panel gets a height - and holds nothing at all until
-      // the site fills it. That is worth saying in those words, because
-      // "nothing matched flood, inundation" describes a search that failed
-      // when what happened is that the page has no such control yet.
+      // The very panel asked for opened and is empty: said in those words.
       if (!appeared && door.related) emptyPanel = door.label;
       if (!opened || !opened.ok) break;
-      // A door that adds no controls has not necessarily failed. The panel
-      // may hold things already counted - every pass reads hidden controls
-      // too - or may render a moment later than the check. Live, the first
-      // door opened and reported nothing revealed, and the loop stopped
-      // there rather than looking again. Looking again is cheap; the budget
-      // and the acted-on set are what stop it going round forever.
+      // A door that adds no controls may still have worked; look again within the
+      // budget.
       if (!appeared && step >= maxSteps - 2) break;
       continue;
     }
 
     const target = (plan && plan.matched && plan.matched[0]) || ambiguousPick || {};
-    // Named after some part of what was asked, or it does not get pressed.
-    // The scorer always has a best candidate - it ranks, it does not judge
-    // whether the winner is worth pressing - so an instruction for a control
-    // this page does not have still got the top of the list pressed. A
-    // command for something that was not there ran anyway.
-    //
-    // A door is exempt, because it is reached through the branch above and
-    // is judged on being named after the request already; this is about
-    // pressing a control as though it were the answer.
+    // A control is pressed only when named after some part of the request; the
+    // scorer always ranks a winner, which is not the same as a match. Doors are
+    // exempt.
     const subjectWords = subjectOf(meaningfulWords(instruction));
     if (subjectWords.length && target.label
         && namedCoverage(target.label, subjectWords) === 0) {
       break;
     }
-    // A number in the request has to be the number on the control. This was
-    // written for the model and not for here, so with no model available
-    // "click 30 days" settled for 7 days - the scorer matching on the word
-    // they share, which is the word that matters least. A control carrying
-    // no number contradicts nothing; one carrying a different number does.
+    // A number in the request must be the control's number.
     const wantNums = String(instruction).match(/\b\d+\b/g) || [];
     const haveNums = String(target.label || "").match(/\b\d+\b/g) || [];
     if (!figuresAgree(wantNums, haveNums)) break;
-    // A partial name inside a section the search opened, where another shut
-    // section may hold the name whole: "bicycle" is Transportation's
-    // Bicycle, not Infrastructure's Bicycle Amenities. Looked for once.
+    // A partial name in a section the search opened, where another shut section
+    // may hold the name whole: looked for once.
     if (openSection && !lookedElsewhere && target.label && subjectWords.length
         && !wholeNamedAmong(instruction, [{ label: target.label, kind: "a" }])) {
       lookedElsewhere = true;
@@ -10339,32 +7884,15 @@ async function pursueGoal(routeGlobal, instruction, { maxSteps = 4, avoid = [] }
     forgetPageTools();
     const r = (ran && ran.result) || {};
     const moved = didItMove(ran);
-    // Proof, as distinct from motion. Asked to enable something, only that
-    // control's own before and after shows it happened - a click that opened
-    // a panel moved the page and proved nothing about the layer inside it.
-    // A pageCheck, a radio pick or a dropdown choice sets state by
-    // construction: if the page moved, something was switched. Only a bare
-    // click is ambiguous about what it accomplished, and only those need the
-    // control's own before and after to settle it. The derived tools report
-    // that state; these raw primitives do not, so the tool's own nature
-    // stands in for it.
+    // Proof, not motion: a check, radio, dropdown or fill sets state by
+    // construction; only a bare click needs the control's own before and after.
     const SETS_STATE = /^page(Check|PickRadio|SelectOption|Fill)$/.test(call.name);
-    // A tool that sets an absolute state and reports no change found the
-    // page already as asked, which is the request carried out. Treating it
-    // as a dead end was not merely pessimistic, it was destructive: "select
-    // huc-8 subbasin" found HUC-08 already selected, called that a failure,
-    // struck it off and picked HUC-06 instead - so the answer to the request
-    // was to set the page to something the request did not ask for, and the
-    // card reported HUC-06 as though that had been the point.
-    //
-    // Only where the control's own state is what was asked for. "No change"
-    // and "the pick did not take" look identical from the outside otherwise,
-    // and claiming the first when it was the second is how this whole class
-    // of confidently wrong answer starts.
+    // A state-setting tool that reports no change found the page already as
+    // asked: the request carried out, when the control's state is what was asked
+    // for.
     const askedFor = call.args && (call.args.value !== undefined ? call.args.value
       : call.args.on !== undefined ? call.args.on : undefined);
-    // A box or radio reports its state as a boolean, a dropdown or a field
-    // as the value it holds, so both shapes count.
+    // Booleans for boxes, values for dropdowns and fields.
     const alreadySo = r.already === true || ran.ok !== false && SETS_STATE && r.itChanged === false
       && (r.now === true
         || (askedFor !== undefined && typeof r.now !== "undefined"
@@ -10379,63 +7907,28 @@ async function pursueGoal(routeGlobal, instruction, { maxSteps = 4, avoid = [] }
       changed: moved, proven, alreadySo, was: r.was, now: r.now,
     });
     if (ran.ok === false) break;
-    // The control the request names completely, pressed: that is the request,
-    // seen or not. Going on hunts for proof by pressing other things.
+    // The control the request names completely, pressed: done, seen or not.
     const record = all.find((c) => c.selector === target.selector) || target;
     if (!proven && !r.itChanged && !record.opensPanel && target.label && wholeNamedAmong(instruction, [{ label: target.label, kind: "a" }])) break;
 
-    // What the instruction still has not accounted for.
-    // What THIS step accounted for, not what the whole plan would have. A
-    // plan can cover every word using several controls while only its first
-    // one runs here - so "enable flood inundation" picked a radio called
-    // Long Range Flood Outlook, which covers "flood", and the loop then
-    // treated "inundation" as accounted for by a control it never touched.
-    // It stopped after one step and reported the wrong layer switched on.
-    // Only a step that worked accounts for anything. A control that did
-    // nothing cannot have carried out the part of the request it is named
-    // after - and striking those words off anyway is what let a later,
-    // different control claim the whole request: "select huc-8 subbasin"
-    // tried HUC-08, which accounted for huc, 8 and subbasin and then did
-    // not work, so by the time HUC-06 was pressed there was nothing left
-    // outstanding and the loop declared the job done on the wrong basin.
+    // What is still unaccounted for: only what this step's control covers, and
+    // only if the step worked.
     const coveredNow = new Set(proven
       ? (((plan && plan.matched && plan.matched[0] && plan.matched[0].covered)
         || (ambiguousPick ? subjectOf(meaningfulWords(ambiguousPick.label || "")) : [])) || [])
       : []);
     remaining = remaining.filter((w) => !coveredNow.has(w));
 
-    // Opening a panel changes the page and accounts for the words, because
-    // the panel is named after what is inside it - so the loop declared the
-    // job done having switched nothing on. The same mistake the outer path
-    // made, living separately in here. Asked to enable something, only that
-    // control's own before and after is proof; a click with no state of its
-    // own is progress, not completion.
+    // Opening a panel is progress, not completion.
     if (proven) { if (!remaining.length) break; continue; }
     if (moved) continue;   // it did something, just not the thing asked for
 
-    // Nothing moved - but striking the control off and pressing the next one
-    // is only right where there is evidence it did nothing. A control that
-    // reports its own state saying "still false" is evidence. A plain click
-    // whose effect this cannot see is not: on a page whose buttons change
-    // something unobservable, "click 30 day" pressed 30 day, could not tell
-    // that it had worked, and went on to press 7 day. Absence of evidence is
-    // not evidence, and the second press is the one that does harm.
+    // Strike a control off only with evidence it did nothing (its own state
+    // unchanged); an unobservable click is not that evidence.
     if (r.itChanged !== false && !stateCommand) break;
 
-    // It acted and nothing moved. On these sites that usually means a nav
-    // link named after the thing rather than the thing - water.noaa.gov has
-    // "Flood Inundation Mapping" in its navbar and as a map layer. The link
-    // accounts for every word, so a loop that stops when the words run out
-    // stops on the wrong control having done nothing. The control is struck
-    // off and the next one tried instead. Strictly bounded: two dead ends,
-    // then stop, because pressing a page one control at a time in the hope
-    // of stumbling onto the right one is its own kind of wrong.
-    // One dead end, then stop. It allowed three, so a request could cost
-    // three real presses on somebody's page while hunting for the control
-    // that worked - "enable precipitation estimate" pressed Precipitation
-    // Frequency Estimates, then Probable Maximum Precipitation, before
-    // reaching the checkbox. The first press failing is information; the
-    // third is just pressing things.
+    // It acted and nothing moved (often a nav link named after the thing): try
+    // the next candidate, after one dead end at most.
     if (++deadEnds > 1) break;
   }
 
@@ -10445,10 +7938,8 @@ async function pursueGoal(routeGlobal, instruction, { maxSteps = 4, avoid = [] }
     forgetPageTools();
     steps.push({ did: "closed", label: openSection.label });
   }
-  // Pressed, and named completely by the request, but nothing the page
-  // shows could confirm it: a layer drawn on a map canvas. That is the
-  // request carried out as far as this can tell, said as unconfirmed - not
-  // "that did not work" about a press that happened.
+  // Pressed, named completely, unconfirmable (a canvas layer): reported as
+  // unconfirmed, not as failed.
   const lastActed = acted[acted.length - 1];
   const behindDoor = steps.some((st) => st.did === "opened" && !steps.some((x) => x.did === "closed" && x.label === st.label));
   const unconfirmed = !!(behindDoor && lastActed && lastActed.ok && !lastActed.proven && lastActed.did === "pageClick"
@@ -10465,46 +7956,24 @@ async function pursueGoal(routeGlobal, instruction, { maxSteps = 4, avoid = [] }
   };
 }
 
-// Did the thing that was pressed actually move? Where the control reports
-// its own before and after, that settles it and the page signature does not
-// get a vote: signatures shift for reasons that have nothing to do with the
-// press - a re-render, a clock, an image arriving late - and a control that
-// says "false -> false" did not change however much else did. Only where
-// there is no state of its own does the page at large stand in for it.
-//
-// Written once because it was written five times, each as
-// `itChanged === true || verified.changed`, and that || is the bug: it lets
-// the page overrule the control about the control.
+// Did the pressed control move? Its own before and after settles it when it
+// has one; the page signature stands in only otherwise.
 function didItMove(ran) {
   const r = (ran && ran.result) || {};
-  // Already the way the request wants it, so the press was not made: the
-  // request is met, and nothing else should be pressed looking for it.
+  // Already as requested: the request is met.
   if (r.already) return true;
   if (typeof r.itChanged === "boolean") return r.itChanged;
   return !!(ran && ran.verified && ran.verified.changed);
 }
 
-// Whether didItMove had anything to go on. runVerified returns no verdict
-// when the page could not be read before or after the action - the bridge
-// gives up after twenty seconds on a busy page - and didItMove reads that
-// as "nothing moved". On RadarViz "switch volume units to acre-feet" set the
-// unit and the card said "ran, but nothing on the page changed": the check
-// had not happened, so the honest answer is that it could not be made.
+// Whether didItMove had anything to go on (the page may not have been
+// readable before or after).
 function couldCheck(ran) {
   const r = (ran && ran.result) || {};
   return typeof r.itChanged === "boolean" || !!(ran && ran.verified);
 }
 
-// A page that is still arriving has nothing to act on yet.
-//
-// Nothing waited for a navigation. "...view the 7 day graph for the first
-// location and then view the tabular data on that page" pressed the link,
-// moved to the location page, and immediately read the controls of a page
-// part-way through loading - so the last step found nothing and the chain
-// ended one step short. The click was right; the reading was too early.
-//
-// A tab with no status at all is treated as settled rather than waited on:
-// Chrome always sets one, and anything else asking is not a browser.
+// Waits for a loading page before acting. A tab with no status is settled.
 async function waitForPageLoad({ timeoutMs = 10000 } = {}) {
   try {
     const [tab] = await askTabQuery();
@@ -10526,14 +7995,8 @@ async function waitForPageLoad({ timeoutMs = 10000 } = {}) {
   }
 }
 
-/* A navigation an action started late.
- *
- * weather.gov's forecast box geocodes the location first and redirects once
- * the answer comes back - a second or two after the submit returned, when
- * the tab still reads "complete" on the page it is about to leave. Reading
- * then read the home page, and the next step of a chain chose among the
- * home page's controls. This watches for the tab to leave fromUrl and, if it
- * does within the time given, waits for the new page to finish.
+/* Waits out a navigation an action started late (a redirect after a geocode):
+ * watches for the tab to leave fromUrl and waits for the new page.
  */
 async function currentTabUrl() {
   try {
@@ -10558,12 +8021,7 @@ async function waitForNavigation(fromUrl, timeoutMs = 4000) {
   return false;
 }
 
-/* Time spent waiting on the page rather than on the model. A page that
- * freezes while it works - RadarViz decoding a radar file, FIMS computing
- * damage - held a step for minutes, and that time came out of the model's
- * budget: the next decision "ran out of time" having done nothing wrong.
- * Counted here and handed back to the model's clock, never taken from it.
- */
+// Time spent waiting on a frozen page is handed back to the model's clock.
 let pageWaitTotal = 0;
 const PAGE_WAIT_GRACE_MS = 600000;   // at most ten minutes back per request
 function pageWaitCredit() {
@@ -10576,10 +8034,7 @@ function pageWaitCredit() {
   };
 }
 
-// A control's name as a key: letters and digits in any script, or failing
-// those the name as written. Flattened to a-z and 0-9 alone, every name in
-// another script and every symbol - 検索, Войти, "×", "+" - came out as
-// the same empty key, so pressing one counted as having pressed them all.
+// A control's name as a key, in any script, so 検索 and × are distinct.
 function pressNameKey(name) {
   const raw = String(name || "").replace(/\s*\([^()]*\)\s*$/, "");
   return foldAccents(raw).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim()
@@ -10588,19 +8043,13 @@ function pressNameKey(name) {
 
 async function runVerified(routeGlobal, toolCall) {
   if (askCancelled()) return { ok: false, error: "cancelled" };
-  // Recorded once the press has gone through: a press that failed (the
-  // control not drawn yet) must not make the retry "already pressed".
+  // Recorded only once the press went through.
   let pressKeys = null;
-  // One press per control per request. A second press of a toggle is its
-  // undo: on City-FIDAP the section sweep pressed Electric Power Plants,
-  // could not see the layer change, and choice pressed it again - on, then
-  // off. Unless the request asks for it twice.
+  // One press per control per request (a second press of a toggle undoes it),
+  // unless the request asks twice.
   if (activeAsk && toolCall && /^page(?:Click|Check)$/.test(toolCall.name)) {
     const pressed = activeAsk.pressed || (activeAsk.pressed = new Set());
-    // A press sent by address alone is known by its name too, from the page
-    // as last read. "Turn on the flood maps, then switch to the 500 year
-    // flood" pressed Flood Maps by a remembered address, then by its name
-    // at another address - two keys, one control, and the layer went off.
+    // A press by address is also keyed by its name from the last read.
     const sel0 = (toolCall.args || {}).selector;
     const known = !toolCall.label && sel0 && pageRead && pageRead.ok
       ? ((pageRead.result && pageRead.result.controls) || []).find((c) => c.selector === sel0) : null;
@@ -10611,10 +8060,7 @@ async function runVerified(routeGlobal, toolCall) {
     }
     const keys = [`s:${sel0 || ""}`, pressNameKey(name) ? `l:${pressNameKey(name)}` : null].filter(Boolean);
     const asked = String(activeAsk.instruction || "");
-    // Open and then close is two presses of one control - but only of the
-    // control both steps name. "Close the welcome window, then show the
-    // drought maps" opens one thing and closes another, and on that reading
-    // Drought Maps was pressed twice, on and then off.
+    // Open-then-close of the same control is two presses; of different ones, not.
     const OPENS = /\b(?:open|show|expand|turn\s+on|switch\s+on|enable)\b/i;
     const CLOSES = /\b(?:close|hide|collapse|turn\s+off|switch\s+off|disable|shut)\b/i;
     const nameWords = name ? meaningfulWords(String(name).replace(/\s*\([^()]*\)\s*$/, "")).filter((w) => !CONTROL_VERB.test(w)) : [];
@@ -10632,25 +8078,18 @@ async function runVerified(routeGlobal, toolCall) {
     pressKeys = keys;
   }
   forgetInventory();
-  // Said as it happens. The panel reads "model is thinking..." from the
-  // moment a generation starts, and nothing said otherwise until the run
-  // ended - so the press, the wait for the page and the read after it all
-  // looked like the model still running, after the page had visibly done
-  // the thing.
+  // The panel is told as the action happens.
   const acting = toolCall && toolCall.label ? `${friendlyToolName(toolCall.name)} "${String(toolCall.label).slice(0, 40)}"` : friendlyToolName(toolCall && toolCall.name);
   if (activeAsk) tellPanel({ type: "agentProgress", text: `carrying it out: ${acting}` });
   const before = await invokeOnActiveTab("pageSignature", []).catch(() => ({ ok: false }));
-  // The name goes with the address, so the page can refuse to press
-  // something else that has since moved into the same place.
+  // The name goes with the address, so the page refuses to press something
+  // else that moved into its place.
   if (toolCall && toolCall.label && /^page(?:Click|Check)$/.test(toolCall.name) && !(toolCall.args || {}).expect) {
     toolCall = { ...toolCall, args: { ...toolCall.args, expect: String(toolCall.label).replace(/\s*\([^()]*\)\s*$/, "") } };
   }
   let result = await executeToolCall(routeGlobal, toolCall);
-  // Found again by name. A menu that re-renders as it opens moves its items,
-  // and the address read a moment before - City-FIDAP's "Public Transit" -
-  // was "not found". Where the caller said which control it meant and the
-  // page now shows exactly one of that name, that one is pressed; two or
-  // none, and the failure stands.
+  // Found again by name when its address went stale: exactly one of that name,
+  // or the failure stands.
   if (result.ok === false && toolCall && toolCall.label && /not found|no such control/i.test(String(result.error || ""))) {
     const want = pressNameKey(toolCall.label);
     const now = want ? await invokeOnActiveTab("inventory", [{}]).catch(() => null) : null;
@@ -10665,20 +8104,11 @@ async function runVerified(routeGlobal, toolCall) {
   const waitFrom = Date.now();
   if (activeAsk) tellPanel({ type: "agentProgress", text: `done: ${acting} - waiting for the page to catch up` });
 
-  // A press that is already taking the page somewhere else is waited for
-  // here, before anything reads the page, not only once the reading below
-  // has proved a navigation. Read during the change-over, the after-signature
-  // was the old page's, or a half-arrived new one's - and the next clause of
-  // a chain read its controls the same way and found none. Costs nothing on
-  // a page that has finished loading, which is the usual case.
+  // A navigation the press started is waited for before reading.
   await waitForPageLoad();
 
-  // Actions are asynchronous far more often than not - a click starts a
-  // fetch or a re-render - so comparing immediately would report a working
-  // action as a no-op.
-  // Capped. A settle that never comes back - a page whose observer fires
-  // without end - held every step after it; twenty seconds is past the
-  // longest wait settle itself allows.
+  // Actions are usually asynchronous, so the page is let settle, capped at
+  // twenty seconds.
   const settleT = Date.now();
   const settled = await Promise.race([
     invokeOnActiveTab("settle", []).catch(() => ({ ok: false })),
@@ -10695,10 +8125,7 @@ async function runVerified(routeGlobal, toolCall) {
   if (!diff.ok) return result;
 
   if (diff.result.changed) forgetPageTools();
-  // Somewhere else entirely now. Everything cached describes the page that
-  // was left behind, and whoever acts next has to be looking at the one that
-  // arrived - so this is settled here, once, rather than by each caller
-  // remembering to.
+  // Navigated: everything cached is dropped here, once.
   if (diff.result.navigated) {
     await waitForPageLoad();
     forgetPageTools();
@@ -10727,10 +8154,8 @@ function friendlyToolName(name) {
     .toLowerCase().trim();
 }
 
-// An action changes one thing; a page changes several. A basemap switch also
-// closed a menu and flipped two navigation toggles, and reporting all of them
-// buries the answer. A change carrying a before and after value is the
-// substance; a boolean flipping is usually a panel opening or a menu closing.
+// A value change is the substance; booleans flipping are usually panels and
+// menus.
 function rankedChanges(verified) {
   const changes = (verified && verified.changes) || [];
   const substantive = changes.filter((c) => c.was !== undefined && c.now !== undefined
@@ -10738,8 +8163,7 @@ function rankedChanges(verified) {
   return (substantive.length ? substantive : changes).slice(0, 4);
 }
 
-// Selectors say nothing. A label, or failing that the tag, at least names the
-// thing that moved.
+// A label, or the tag, names what moved.
 function nameOfChange(change) {
   if (change.label) return change.label;
   const selector = String(change.selector || "");
@@ -10754,15 +8178,13 @@ function describeVerification(verified, toolCall) {
   if (top && top.was !== undefined && top.now !== undefined) {
     return { tone: "ok", text: `${nameOfChange(top)}: ${top.was} -> ${top.now}` };
   }
-  // A fragment change is the same page showing a different view, which is how
-  // most map pages record centre and zoom.
+  // A fragment change is a map view change.
   if (verified.viewChanged) return { tone: "ok", text: "the map view updated" };
   if (verified.navigated) {
     return { tone: "ok", text: `moved to ${verified.navigated.to.replace(/^https?:\/\//, "").split("?")[0].slice(0, 50)}` };
   }
   if (!verified.changed) {
-    // The important case. Silence here is what made a failed action look
-    // successful - some tools need a panel opened first, and say so.
+    // Said when nothing changed, with the tools that need a panel opened first.
     return {
       tone: "alert",
       text: `${toolCall.name} ran but nothing on the page changed - it may need a panel opened first, or the control may not apply here`,
@@ -10771,50 +8193,32 @@ function describeVerification(verified, toolCall) {
   return { tone: "ok", text: `${verified.changeCount} thing${verified.changeCount === 1 ? "" : "s"} on the page changed` };
 }
 
-// Control tools depend on which site is open; data tools never do.
-//
-// GENERIC's tools belong on every route, because the GENERIC bundle is now
-// injected alongside every named manifest - so a page control can be matched
-// on a NOAA page, planned as pageClick, and then fail to execute because the
-// definition was missing from that route's list. Planning something the
-// executor cannot find is the worst of both.
+// GENERIC's tools are on every route, since its bundle is injected beside
+// every named manifest.
 function toolsFor(routeGlobal) {
   const named = TOOL_DEFS[routeGlobal] || [];
   const generic = routeGlobal === "GENERIC" ? [] : (TOOL_DEFS.GENERIC || []);
   return [...named, ...generic, ...DATA_TOOLS];
 }
 
-
 function findToolDef(route, name) {
   return toolsFor(route).find((d) => d.name === name);
 }
 
-// Check aistudio.google.com/apikey's own model list if this ever 404s -
-// Google's free-tier model names change more often than most APIs'.
-// Shared by llmPlan and smartAsk below: whichever model
-// decided on a tool call, actually running it is the same one step either
-// way - look up the real manifest function behind the tool's WebMCP-style
-// name, reorder the model's named arguments into the positional array
-// invokeOnActiveTab expects, run it.
+// Runs a tool call: finds the manifest function behind the tool name,
+// reorders the named arguments into the positional array, and invokes it.
 async function executeToolCall(routeGlobal, toolCall) {
   if (askCancelled()) return { ok: false, error: "cancelled" };
   const def = findToolDef(routeGlobal, toolCall.name);
-  // Not in TOOL_DEFS, so it is one of the page's own - derived from its
-  // controls and named after them, which is the whole point of offering
-  // those to a model. Without this the loop was open at the last step: the
-  // model was handed click30DayPrecipitation, picked it correctly, and the
-  // executor said no tool by that name exists.
+  // Not in TOOL_DEFS: a tool derived from the page's own controls.
   if (!def) {
     const viaPage = await invokeOnActiveTab("pageToolCall", [toolCall.name, toolCall.args || {}])
       .catch((err) => ({ ok: false, error: String((err && err.message) || err) }));
     if (viaPage.ok) return { ...viaPage, calledOn: "page tool" };
-    // Deliberately not "the model picked" - every planner here is
-    // deterministic, and blaming a model that was never consulted sends
-    // anyone debugging this in the wrong direction.
+    // Not "the model picked": these planners are deterministic.
     throw new Error(`no tool named "${toolCall.name}" is available on this page${viaPage.error ? ` (${viaPage.error})` : ""}`);
   }
-  // A data tool answers from an API and never touches the page, so it skips
-  // the whole permission/injection/bridge path a control tool needs.
+  // A data tool answers from an API and never touches the page.
   if (def.run) {
     return { ok: true, result: await def.run(toolCall.args || {}), calledOn: "DATA" };
   }
@@ -10822,13 +8226,8 @@ async function executeToolCall(routeGlobal, toolCall) {
   return invokeOnActiveTab(def.fn, args);
 }
 
-// GENERIC's pageClick/pageFill/pageSelectOption all require a real CSS
-// selector, but the model is never otherwise shown the page - without this,
-// it has to guess a selector blind for anything it hasn't seen. inventory()
-// is cheap and read-only, so it's run up front and stuffed into a system
-// message instead of building a real multi-turn "call pageInventory, see
-// results, then decide" loop - one well-populated turn is enough for a
-// one-shot action like "select Alaska," and is a much smaller change.
+// The page's inventory as context for the model, so it never guesses a
+// selector.
 function formatInventoryContext({ url, controlCount, patternCount, controls }, { maxControls = 40 } = {}) {
   const ranked = [...controls].sort((a, b) =>
     a.confidence === b.confidence ? 0 : a.confidence === "high" ? -1 : 1);
@@ -10853,11 +8252,7 @@ async function buildGenericContext() {
   return formatInventoryContext(inv.result);
 }
 
-// Every route's TOOL_DEFS descriptions today are one line of plain English -
-// none of them get ENV_VOCAB's synonym tables (SUPPLIED.PARAMS-style
-// mappings already baked into web-controls.js/site-controls.js by hand, one
-// per site, when this is the same domain knowledge every time). Computed
-// once at load time since it doesn't depend on any page state.
+// ENV_VOCAB's synonyms as a preamble, computed once.
 function envVocabPreamble() {
   if (typeof ENV_VOCAB === "undefined") return null;
   const paramLines = Object.entries(ENV_VOCAB.parameters).map(([c, syn]) => `${c}: ${syn.join(", ")}`);
@@ -10867,59 +8262,18 @@ function envVocabPreamble() {
 }
 const ENV_VOCAB_CONTEXT = envVocabPreamble();
 
-// Combines the two context sources: ENV_VOCAB (every route) and, for
-// GENERIC specifically, the page's live inventory (see buildGenericContext
-// above). Single entry point for smartAsk/llmPlan to call.
-// What a model should be choosing between on this page.
-//
-// It used to get the static TOOL_DEFS - pageClick{selector}, pageFill{selector}
-// - plus forty rows of inventory pasted into its context as prose, and was
-// expected to read the CSS and construct a selector. That is the blind-selector
-// problem this project spent its time removing from the deterministic planner,
-// handed to the model instead. Picking between named things is what models are
-// good at; building selectors is what they are bad at.
-//
-// So the page's own tools come first: named from its labels, with enums drawn
-// from its own options, and nothing to construct. The manifest's verified tools
-// join them, because those were checked against the real site. The generic
-// selector primitives are left out entirely.
+// Context for the model: ENV_VOCAB, plus the page's own tools (named from its
+// labels, enums from its options) and the manifest's verified tools. The
+// generic selector primitives are left out: models choose between names well
+// and build selectors badly.
 /* ---------------------------------------------------------------------------
- * One list, one picker.
- *
- * There have been two systems in here. A control request goes through tools
- * derived from the page: ranked, picked, run, verified. A data question went
- * through something else entirely - a vocabulary of measurement words, a
- * hand-written table reader, a link walker, then an agency API - and never
- * reached the derived tools at all. They were built, counted, shown in the
- * card, and skipped.
- *
- * Every bug this week was in the second system. "Acre-ft" read as feet,
- * "storage" unknown, eight dates summed, nine rivers averaged: all of it
- * hand-written vocabulary meeting a page that had not read the vocabulary.
- * Meanwhile the derived layer was quietly right on four sites nobody had
- * written a line for.
- *
- * So: one list. The page's own controls, the tools that read and calculate,
- * the route's verified tools, and the agency lookups - ranked together and
- * picked once. A question and an instruction stop being different kinds of
- * thing, which is what makes a new site work without anybody deciding in
- * advance which kind of site it is.
- *
- * This runs ahead of the older cascade and stands aside unless it has a
- * clear winner, so nothing that already worked stops working while the
- * mechanism earns its place.
+ * One list, one picker: the page's derived controls, the read and compute
+ * tools, the route's verified tools and the agency lookups, ranked together
+ * and picked once. Runs ahead of the older cascade and stands aside unless it
+ * has a clear winner.
  */
-// Which state a site belongs to, from its own address.
-//
-// "Smith river discharge" asked on cdec.water.ca.gov came back with nine
-// rivers from New Hampshire to Alaska. Every reading correct, and the one
-// that was obviously meant - California's - buried among eight that were
-// not. The site had said which state it was about in its own hostname and
-// nothing read it.
-//
-// Only ever used to narrow, only when no state was named, and always said
-// out loud: a hint that quietly answers about the wrong place is worse than
-// no hint at all.
+// A site's state from its own address (cdec.water.ca.gov is California), only
+// to narrow when no state was named, and always said.
 function stateFromSite(url, title) {
   let host = "";
   try { host = new URL(url).hostname.toLowerCase(); } catch (e) { return null; }
@@ -10935,35 +8289,18 @@ function stateFromSite(url, title) {
   return null;
 }
 
-// Deriving tools means walking every control on the page, and a real portal
-// has hundreds - CDEC has 667. Doing that on every ask, and then again when
-// the older cascade asks for an inventory of its own, made a single question
-// walk the page three times. On a heavy page that is the difference between
-// an answer and a timeout.
-//
-// Cached per page for a few seconds, and thrown away the moment an action
-// changes anything, because stale tools are worse than slow ones.
+// Derived tools cached per page for a few seconds and dropped on any action.
 const TOOLS_CACHE = new Map();
 const TOOLS_TTL_MS = 8000;
 
-// One read of the page per request, shared by everything that needs it.
-// Five separate paths each asked the page to list its controls - the span
-// check, the option check, the two naming checks, the sequence runner - so a
-// single instruction walked a hundred and fifty controls four or six times
-// over before anything happened. Nothing had changed between those reads by
-// construction: they all run before the first action.
-//
-// Thrown away the moment the page is acted on, and at the start of every
-// request, because after that it is a description of a page that no longer
-// exists - which is the only way a cache like this can lie.
+// One read of the page per request, shared by every path, and dropped when
+// the page is acted on and at the start of each request.
 let pageRead = null;
 function forgetInventory() { pageRead = null; forgetMeaning(); }
 async function readInventory() {
   if (pageRead) return pageRead;
-  // A read that failed at once - the page still loading, the reader not
-  // yet in it - is tried again next time rather than kept: kept, it stood
-  // in for the page for the rest of the request. One that failed slowly
-  // is kept, or every later read would wait out the same timeout again.
+  // A read that failed at once is retried next time; one that failed slowly is
+  // kept, so its timeout is not waited out again.
   const startedAt = Date.now();
   const read = await invokeOnActiveTab("inventory", [{ includeHidden: true }])
     .catch(() => ({ ok: false }));
@@ -10977,8 +8314,7 @@ function forgetPageTools(tabId) {
   else TOOLS_CACHE.delete(tabId);
 }
 
-// A control behind a closed panel: open the panel first, and the page's
-// tools are read again because the panel changed them.
+// A control behind a closed panel: open the panel first and re-read.
 async function revealFirst(c) {
   if (!c || !c.hidden || !c.revealedBy) return;
   await invokeOnActiveTab("openDisclosure", [c.revealedBy]).catch(() => null);
@@ -10996,28 +8332,15 @@ async function cachedPageTools(tabId, url) {
 
 async function unifiedTools(routeGlobal, instruction, { acting = false } = {}) {
   const fromPage = await agentTools(routeGlobal, instruction, { max: 40 });
-  // An instruction to do something cannot be satisfied by looking something
-  // up. "Click on wildcat creek new london" was answered with a USGS gauge
-  // record - the right creek, and not remotely what was asked. A lookup
-  // answers; it does not act, so it is not a candidate when the sentence is
-  // an instruction.
+  // An instruction is never answered by a lookup.
   const data = acting ? [] : DATA_TOOLS.map((d) => ({
     name: d.name, description: d.description, parameters: d.parameters, kind: "data",
   }));
 
-  // And the mirror of it. A question cannot be answered by pressing
-  // something: "wildcat creek new london discharge" picked the link named
-  // Wildcat Creek, which clicks away from the page without reporting a
-  // number. Derived tools are named verb-first precisely so this is legible
-  // - click, choose, toggle and type act; read, list and compute report.
-  //
-  // Acting is still how a question sometimes gets answered, but that is the
-  // job of following the site, which acts and then reads. It is not an
-  // answer on its own.
+  // A question is never answered by a press alone: click, choose, toggle and
+  // type act; read, list and compute report.
   const acts = /^(click|choose|toggle|type|search)[A-Z]/;
-  // And the other way: a command does not end in a read. "Turn off the
-  // road" chose readThisPage - road is one letter from read - and reported
-  // that reading changed nothing.
+  // A command does not end in a read ("road" is one letter from "read").
   const asksToRead = /\b(read|list|tell|say|says|summar\w+)\b/i.test(instruction);
   const fromThisPage = fromPage.all
     .map((t) => ({ ...t, kind: t.kind || "page" }))
@@ -11027,17 +8350,9 @@ async function unifiedTools(routeGlobal, instruction, { acting = false } = {}) {
   return [...fromThisPage, ...data];
 }
 
-// A pick worth acting on: clearly ahead, and ahead by enough. A near-tie
-// means the question was ambiguous, and guessing at an ambiguous question is
-// how confident wrong answers get made.
-// How much of what was asked a tool accounts for *by its own name*. Words
-// poured into a free-text argument do not count. A tool with a label or query
-// parameter can absorb any word at all and still look like a match, which is
-// how "enable flood inundation" chose a hand-written tool called toggle flood
-// category: it covers "flood" by name and took "inundation" as a label, so
-// the wrong layer switched on while the card said done. Measured on the name
-// alone, not the description - a paragraph mentioning a word is not the same
-// as a control called after it.
+// A pick worth acting on is clearly ahead. namedCoverage: how much of the
+// request a tool covers by its own name, not by words poured into a free-text
+// argument or its description.
 function namedCoverage(nameish, words) {
   const text = String(nameish || "").replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase();
   if (!text) return 0;
@@ -11065,10 +8380,7 @@ function confidentPick(tools, instruction) {
   if (!best || best.score < 6) return null;
   if (next && best.score - next.score < 2) return null;
 
-  // Something other than the verb has to match. A tool whose score comes
-  // entirely from words like click, set or choose has matched the shape of
-  // the sentence and none of its content - which is how "click dew point"
-  // reached "Terms of Use" four times in a row.
+  // Something other than the verb must match.
   const subject = words.filter((w) => !verbFamily(w) && !CONTROL_VERB.test(w));
   const vocab = toolVocabulary(best.t);
   const args = argsForTool(best.t, instruction, words);
@@ -11079,26 +8391,13 @@ function confidentPick(tools, instruction) {
     || vocab.enums.some((e) => wordMatchesText(w, String(e).toLowerCase())));
   if (subject.length && !hits.length) return null;
 
-  // And nothing important may be dropped. "Click snow depth" matched a nav
-  // link called National Snow Analysis on "snow" while "depth" - the word
-  // that says which thing was meant - went unaccounted for. Half a subject
-  // matched is a different control, not this one.
-  // A word carried into an argument is not dropped: pageCompute's name says
-  // nothing about reservoirs, and "average reservoir storage" is answered by
-  // handing it "reservoir storage" as the thing to calculate over. Only a
-  // word that reaches neither the tool nor its arguments has been lost.
+  // And nothing important may be dropped; a word carried into an argument
+  // (pageCompute's subject) is not dropped.
   const inArgs = JSON.stringify(args || {}).toLowerCase();
   const dropped = subject.filter((w) => !hits.includes(w) && !wordMatchesText(w, inArgs));
 
-  // Two ways a match can be good enough, and a plain ratio is neither.
-  //
-  // "Click on wildcat creek new london" leaves "new london" unaccounted for
-  // and is still exactly right: the tool is called Wildcat Creek and every
-  // word of it was named. "Click snow depth" also leaves one word of two,
-  // but the tool is National Snow Analysis and one word in three matched -
-  // a different control that happens to share a word.
-  //
-  // So: most of what was asked for, or most of what the tool is called.
+  // Good enough means most of what was asked for, or most of what the tool is
+  // called ("click on wildcat creek new london" names all of Wildcat Creek).
   const nameWords = vocab.fromName.split(/\s+/).filter((w) => w.length > 2 && !verbFamily(w));
   const nameCovered = nameWords.filter((w) => subject.some((q) => wordMatchesText(q, w))).length;
   const mostOfTheAsk = hits.length > dropped.length;
@@ -11108,11 +8407,7 @@ function confidentPick(tools, instruction) {
 }
 
 async function agentTools(routeGlobal, instruction = "", { max = 24 } = {}) {
-  // !d.run was meant to drop the data lookups, which answer from an agency
-  // rather than the page. It also dropped pageCompute, which orchestrates
-  // page reads to do arithmetic - so the model was asked for "average
-  // reservoir storage" with no tool capable of an average anywhere in its
-  // list, and had nothing to pick but a wrong answer.
+  // The data lookups are left out, but pageCompute (page arithmetic) stays in.
   const dataNames = new Set(DATA_TOOLS.map((d) => d.name));
   const verified = (TOOL_DEFS[routeGlobal] || [])
     .filter((d) => !dataNames.has(d.name) && !needsRealSelector(d));
@@ -11125,37 +8420,20 @@ async function agentTools(routeGlobal, instruction = "", { max = 24 } = {}) {
     ...pageTools.map((t) => ({ name: t.name, description: t.description, parameters: t.inputSchema })),
   ];
 
-  // Tool choice degrades as the list grows, and a page can easily publish
-  // fifty. The scorer that answers most instructions on its own is a cheap
-  // relevance filter for the rest: rank by it, keep the top few, and always
-  // keep the readers - a model that can act but cannot see the result is the
-  // same blind agent in a different costume.
+  // Tool choice degrades as the list grows: rank by the scorer and keep the top
+  // few, plus the readers.
   const words = meaningfulWords(instruction);
-  // The readers must be reachable, but scoring them as infinitely relevant
-  // put readThisPage at number 1 for every question - and a small model
-  // asked to pick from a numbered list has a strong pull toward the first
-  // entry. "Average reservoir storage" was offered readThisPage first and
-  // pageCompute sixth. Kept, but at the end, where being present costs
-  // nothing and being first costs the answer.
-  // Scored like everything else. Pinning them first made readThisPage the
-  // answer to every question; burying them last meant "what does this page
-  // say" could not reach them either and picked a random link. They compete
-  // on merit, and are appended afterwards only if they did not make the cut,
-  // so they stay reachable without being privileged.
+  // The readers compete on merit and are appended only if they missed the cut,
+  // so they are reachable without being listed first (small models favour the
+  // first entry).
   const always = new Set(["readThisPage", "listPageControls", "listPageDataRequests"]);
-  // A question asking for a calculation is asking for the tool that
-  // calculates, whatever nouns it also contains. Without this, "average
-  // reservoir storage" put clickReservoirs first on a reservoir page -
-  // a strong word match and entirely the wrong kind of thing.
+  // A calculation question wants the tool that calculates.
   const asksForMaths = !!aggregateWanted(instruction);
-  // A request to look at the page is a request for the tool that reads it,
-  // however the page's own links happen to be worded.
+  // A request to look at the page wants a reader.
   const asksToRead = /\b(read|say|says|show(ing)?|what.s on|contents?|summar\w+)\b/i.test(instruction);
   const bonus = (t) => {
     if (asksForMaths && t.name === "pageCompute") return 12;
-    // The read bonus goes to whichever reader the question is actually
-    // about, not always readThisPage - "read the map points" is a read, and
-    // it is not a read of the page's text.
+    // The read bonus goes to the reader the question is about.
     if (asksToRead && /^(read|list)[A-Z]/.test(t.name)) {
       const named = meaningfulWords(instruction)
         .some((w) => w.length > 3 && wordMatchesText(w, t.name.toLowerCase()));
@@ -11173,8 +8451,7 @@ async function agentTools(routeGlobal, instruction = "", { max = 24 } = {}) {
         .map((x) => x.t)
     : combined;
 
-  // Reachable even when they did not rank: a model that can act but cannot
-  // read the result is working blind.
+  // Readers stay reachable even when they did not rank.
   const head = ranked.slice(0, max);
   const missing = combined.filter((t) => always.has(t.name) && !head.includes(t));
   return {
@@ -11211,10 +8488,8 @@ async function ensureOffscreenDocument() {
   creatingOffscreen = chrome.offscreen.createDocument({
     url: OFFSCREEN_URL,
     reasons: ["WORKERS"], // closest existing justification; WebLLM does its
-    // real work via WebGPU + a Worker internally, and Chrome's offscreen
-    // reason list (as of this writing) has no dedicated "WEBGPU" or
-    // "AI_MODEL" value - WORKERS is the standard stand-in other on-device-
-    // model extensions use for exactly this situation.
+    // WebLLM works through WebGPU and a Worker; Chrome's offscreen reasons have
+    // no WebGPU value, so WORKERS is the usual stand-in.
     justification: "Run the WebLLM model, which needs WebGPU, unavailable in a service worker.",
   });
   try {
@@ -11224,58 +8499,28 @@ async function ensureOffscreenDocument() {
   }
 }
 
-// The local model is OFF unless explicitly switched on. Two reasons, both
-// measured rather than assumed: an 8B model saturates the GPU for as long as
-// it runs (minutes on ordinary hardware), which is felt as the whole machine
-// slowing down, not just this extension being slow; and it downloads several
-// gigabytes before it can answer anything at all. Neither is acceptable as a
-// default for a tool whose fast paths already answer most questions in under
-// a second. The debug tools can still load it explicitly - clicking a button
-// labelled "load model" is its own consent.
-// On by default here, where it was opt-in before. The model is the planner
-// on this branch, and leaving it behind a setting nobody had turned on meant
-// every instruction quietly fell through to the keyword scorer: the panel
-// said page-match and manifest, diagnose said the offscreen document was not
-// up, and the model had never been asked anything. Someone can still turn it
-// off; the default now matches what the extension is for.
+// The local model is on unless switched off.
 async function isLocalModelEnabled() {
   const { localModelEnabled } = await chrome.storage.local.get("localModelEnabled");
   return localModelEnabled !== false;
 }
 
-// Start loading the model as soon as the browser opens, or the extension is
-// installed/reloaded, instead of waiting for someone to actually ask it
-// something. Doesn't shrink the real download time, just moves the wait to
-// before it's needed rather than during it - after the first successful
-// load ever, the weights are cached locally, so this finishes fast on every
-// later browser launch.
+// warmModel: loads the model in the offscreen document ahead of an ask, when
+// the panel requests it. Never on browser start: the hidden document would
+// hold gigabytes all day.
 async function warmModel() {
   if (!(await isLocalModelEnabled())) return; // no download, no GPU, until asked for
-  // Not while the panel is open. It hosts the model now, and warming the
-  // hidden one as well puts two copies of the same weights on one card.
+  // Not while the panel is open: it hosts the model, and two copies would
+  // share one GPU.
   if (await panelIsOpen()) return;
   try {
     await ensureOffscreenDocument();
     chrome.runtime.sendMessage({ target: "offscreen", type: "llmWarm" });
   } catch (e) { /* best effort - a real llmPing later will surface any real error */ }
 }
-// Not on browser start any more. The default is five gigabytes, and the
-// hidden document holds it for as long as the browser is open - so on an
-// eight gigabyte machine, merely having the extension installed took most of
-// the memory from everything else on the computer, all day, whether or not
-// it was ever asked anything. The panel loads its own copy when it opens,
-// which is when somebody is about to ask.
 
-// The download, on the toolbar, whether or not the panel is open.
-//
-// Progress was broadcast to the panel and nowhere else, so the one moment it
-// matters most - somebody has just installed this, and five gigabytes are
-// coming down - had nothing on screen at all. The panel is shut then, by
-// definition: nobody opens a side panel before they know there is anything
-// to wait for. The badge is the only surface that is always visible.
-//
-// Guarded throughout: a badge that throws must never be the thing that stops
-// a model loading.
+// Download progress on the toolbar badge, the one surface always visible.
+// Guarded: a badge error must never stop a model loading.
 function showLoadingBadge(text) {
   try {
     if (!(chrome.action && chrome.action.setBadgeText)) return;
@@ -11296,8 +8541,7 @@ if (chrome.runtime && chrome.runtime.onMessage) {
   chrome.runtime.onMessage.addListener((msg) => {
     if (!msg || msg.type !== "llmProgress") return;
     const text = String(msg.text || "");
-    // WebLLM reports "... 41% completed, 12 secs elapsed". A percentage is
-    // the only part that fits on a badge and the only part anyone wants.
+    // The percentage from WebLLM's progress text.
     const pct = text.match(/(\d{1,3})\s*%/);
     if (pct) {
       showLoadingBadge(`${pct[1]}%`);
@@ -11309,8 +8553,7 @@ if (chrome.runtime && chrome.runtime.onMessage) {
       showLoadingBadge("...");
       setActionTitle(`web-controls - ${text.slice(0, 120)}`);
     }
-    // A download that stops reporting should not leave a stale figure on the
-    // toolbar for the rest of the session.
+    // A stalled download does not leave a stale figure.
     if (badgeClearAt) clearTimeout(badgeClearAt);
     badgeClearAt = setTimeout(() => {
       modelStatus({ maxAgeMs: 0 }).then((st) => {
@@ -11323,58 +8566,31 @@ if (chrome.runtime && chrome.runtime.onMessage) {
   });
 }
 
-// MV3 service workers get terminated by Chrome after a period of perceived
-// inactivity - confirmed live: a real WebLLM inference call (genuinely
-// correct, just slow on this hardware) got killed mid-wait, surfacing as
-// "the message channel closed before a response was received" with no
-// error and no result, no matter how the response was being listened for.
-// A pending chrome.* API call is supposed to reset Chrome's idle timer, but
-// that didn't hold up for a multi-minute wait in practice. The standard
-// workaround: ping some trivial API on an interval well under whatever the
-// real threshold is, for exactly as long as the slow operation is pending.
+// Chrome stops an idle MV3 service worker even mid-wait on a slow model
+// call, so a trivial API is pinged while the call is pending.
 function keepAlive() {
   const id = setInterval(() => chrome.runtime.getPlatformInfo(() => {}), 20000);
   return () => clearInterval(id);
 }
 
-// Progress for the panel, if one is open. With the panel shut Chrome rejects
-// the send ("Receiving end does not exist"), and that is nobody's problem.
+// Progress for the panel if it is open; with it shut the send fails quietly.
 function tellPanel(message) {
   try { Promise.resolve(chrome.runtime.sendMessage(message)).catch(() => {}); }
   catch (e) { /* nobody listening */ }
 }
 
 /* ---------------------------------------------------------------------------
- * Ask history.
- *
- * A popup is destroyed the moment it loses focus - clicking the page, another
- * tab, another window. Anything still running then has nowhere to deliver its
- * answer, and everything already on screen is gone on reopening. For a slow
- * ask (a model, a bounding-box sweep) that is most of them.
- *
- * The work itself already survives: it runs in the service worker, kept alive
- * across the wait. Only the *destination* was disappearing. So results are
- * written here as they complete, and the popup renders from this rather than
- * from its own memory - which also means an answer that arrives while the
- * popup is shut is waiting when it is next opened, instead of being lost.
- *
- * An ask is recorded as "running" before the work starts, so a popup opened
- * mid-flight shows it in progress rather than showing nothing at all.
+ * Ask history: results are written to storage as they complete, and the panel
+ * renders from there, so an answer arriving while it is closed is waiting
+ * when it reopens. An ask is recorded as running before its work starts.
  */
 const HISTORY_KEY = "askHistory";
-// Sixty, not thirty. A bench run is up to forty-one prompts on one site,
-// so the first eleven scrolled out of the panel before the run had
-// finished - the file kept every row, but somebody watching could not see
-// the start of what they had just run and reasonably thought it had been
-// cut off. A whole run has to fit.
+// Sixty, so a whole bench run fits.
 const HISTORY_LIMIT = 60;
 
-// A fresh worker, or a fresh page for the widget, has no request running.
-// An entry still marked running died with the one before - the worker was
-// restarted under it - and would otherwise say "still running" forever.
-// History is read, changed and written back with an await in between, and
-// its callers do not wait for each other: an ask starting while the last
-// one was being closed lost one of the two writes. One queue, every writer.
+// An entry still marked running from before a worker restart is closed.
+// Every write goes through one queue, since callers do not wait for each
+// other.
 let historyQueue = Promise.resolve();
 function withHistory(fn) {
   const p = historyQueue.then(fn);
@@ -11406,14 +8622,9 @@ async function readHistory() {
   return Array.isArray(got[HISTORY_KEY]) ? got[HISTORY_KEY] : [];
 }
 
-// Only the presentation and a short summary are kept. Whole payloads - a
-// captured feed body, a statewide gauge list - would blow past the storage
-// quota within a few asks, and the popup never renders them anyway.
+// Only the presentation and a short summary are kept, within storage quota.
 function historyEntry(id, instruction, patch) {
-  // Fields are listed rather than spread. Spreading let a caller's whole raw
-  // result through - a captured feed body, a statewide gauge list - which
-  // would exhaust the storage quota within a few asks, and the popup renders
-  // none of it anyway.
+  // Fields are listed, not spread, so raw payloads stay out.
   return {
     id, instruction, at: new Date().toISOString(),
     status: patch.status,
@@ -11443,31 +8654,15 @@ function recordAsk(id, instruction, patch) {
 }
 
 /* ---------------------------------------------------------------------------
- * "What can I do here?"
- *
- * Nobody can use what they cannot find: dozens of verified tools per route,
- * plus whatever inventory() turns up, and no way to learn any of them but to
- * guess.
- *
- * A plain function rather than a message handler, because smartAsk needs it
- * and a service worker's sendMessage is never delivered to its own listener -
- * routing "what can I do here" through messaging looked right and silently
- * answered nothing at all.
+ * "What can I do here?" A plain function, since a service worker never
+ * receives its own messages.
  */
-// A self-test, because diagnosing this from screenshots has been the slowest
-// part of building it. Each step is the real call the extension makes, run in
-// the order it makes them, reporting what came back. One command, one output,
-// no interpretation needed - and it never throws, because a diagnostic that
-// crashes tells you less than one that reports the crash.
+// diagnose: runs the extension's real calls in order and reports each
+// result. Never throws.
 async function runDiagnostics() {
   const steps = [];
-  // Three outcomes, not two. A browser with no WebMCP is not a fault to fix -
-  // counting it as one would put a red mark on every working install and bury
-  // the failure that matters underneath it.
-  // Ninety cut the end off three separate diagnoses in a row, and the end is
-  // where the way out lives - the flag to try, the model to switch to, the
-  // build to install. A line nobody can act on is not a shorter diagnosis, it
-  // is a worse one.
+  // Three outcomes, not two: an optional feature missing is not a fault. Lines
+  // are long enough to keep the advice at their end.
   const DIAG_LINE = 160;
   const step = async (name, fn, { optional = false } = {}) => {
     const t0 = Date.now();
@@ -11515,8 +8710,7 @@ async function runDiagnostics() {
     return `${(d.tables || []).length} tables, ${(d.labelledNumbers || []).length} numbers`;
   });
   await step("WebMCP", async () => {
-    // Says what is true rather than what used to be. Publishing is parked, so
-    // a count of tools here would be reporting a path nothing walks.
+    // Publishing is parked, so no tool count is reported for it.
     if (!PUBLISH_WEBMCP) {
       const r = await invokeOnActiveTab("mcpTools", []).catch(() => ({ ok: false }));
       const theirs = ((r.ok && r.result && r.result.tools) || [])
@@ -11528,9 +8722,7 @@ async function runDiagnostics() {
     if (!r.result.available) throw new Error("no modelContext API in this browser (expected outside Edge 147+)");
     return `${r.result.tools.length} tools · ${r.result.readFrom || "none readable"}`;
   }, { optional: true });
-  // The planner itself. Every other row here described the page; the thing
-  // that now decides what to do on it went unmentioned, so "why didn't the
-  // model run" meant opening the offscreen document's own console.
+  // The planner itself.
   await step("local model", async () => {
     const st = await modelStatus({ maxAgeMs: 0 });
     if (!st) return "not answering - the offscreen document may not be up yet";
@@ -11539,22 +8731,12 @@ async function runDiagnostics() {
     if (st.loading) return `still loading · ${st.progress || "no progress reported yet"}`;
     return "not started - it loads on first use, or when this panel is opened";
   }, { optional: true });
-  // The adapter itself, not just that the API exists. This is the difference
-  // between a machine where an 8B does a whole instruction in half a minute
-  // and one where it cannot finish a single decision in forty-five seconds,
-  // and until now there was nothing anywhere that would tell the two apart.
-  // The model itself, on a prompt too small to blame. Four explanations have
-  // now been offered for the same wait - it cannot interpret the request, it
-  // is too big, the GPU is software, the prompt is too long - and the first
-  // three were wrong. This is the measurement that separates the last one
-  // from the machine.
+  // The GPU adapter, and the model's speed on a tiny prompt, which tells a
+  // slow machine from a long prompt.
   await step("model speed", async () => {
     const st = await modelStatus({ maxAgeMs: 0 });
     if (!st || !st.ready) return "not loaded yet - load it and run this again";
-    // Measured where the model actually runs. This only ever asked the
-    // offscreen document, so on a machine whose panel does 25 tokens a
-    // second it reported 54 seconds for twelve tokens and announced "the
-    // model cannot run on this machine" - about a window nothing uses.
+    // Measured where the model runs (the panel when open).
     const bench = async () => {
       if (await panelIsOpen()) {
         const said = await chrome.runtime.sendMessage({ target: "panel", type: "panelBench",
@@ -11565,14 +8747,7 @@ async function runDiagnostics() {
       return await chrome.runtime.sendMessage({ target: "offscreen", type: "llmBench" })
         .catch(() => null);
     };
-    // Twice, and the second one counts.
-    //
-    // The first call after the engine has been sitting idle pays for shader
-    // compilation and a fresh KV cache, and that is not what anybody means
-    // by how fast the model is. Measured once, this reported "12 tokens took
-    // 8.9s (13.8 tokens/s) - too large for this machine" - a sentence that
-    // contradicts itself in its own width, about a model doing thirteen
-    // tokens a second, on a machine already running it.
+    // Twice, and the second counts: the first pays for shader compilation.
     let r = await bench();
     if (r && r.ok) {
       const again = await bench();
@@ -11582,20 +8757,10 @@ async function runDiagnostics() {
     if (!r.ok) throw new Error(r.error || "the benchmark did not finish");
     const decode = r.decodePerS ? `${r.decodePerS.toFixed(1)} tokens/s` : "unmeasured";
     const first = r.firstTokenS != null ? `${r.firstTokenS.toFixed(1)}s to first token` : null;
-    /* Judged on the rate, which is what decides whether this is usable, and
-     * not on the clock, which also contains the warm-up.
-     *
-     * A model turning out ten tokens a second answers an instruction; one
-     * turning out a tenth of a token a second cannot, and that is a
-     * difference of two orders of magnitude, not of a few seconds. Judging
-     * total milliseconds put a healthy engine and a hopeless one on the
-     * same side of one threshold.
-     */
+    // Judged on decode rate, not total time, which includes warm-up.
     const TOO_SLOW = 3;
     if (r.decodePerS != null && r.decodePerS < TOO_SLOW) {
-      // Named from what is actually loaded, and only where something
-      // smaller exists. This said 'say "use 3b"' to a machine with the 3B
-      // already loaded, which is advice to change nothing.
+      // Suggests a smaller model only where one exists.
       const now = st.model || WC_DEFAULT_MODEL;
       const smaller = (globalThis.WC_MODELS || [])
         .filter((m) => m.vramMB < (globalThis.WC_MODEL_VRAM(now) || Infinity))
@@ -11619,41 +8784,22 @@ async function runDiagnostics() {
         + " - every model will be about ten times slower than on the graphics card."
         + " Check chrome://gpu and that hardware acceleration is enabled in Chrome's settings");
     }
-    // The number that actually decides throughput, and the one this line was
-    // missing. WebLLM asks the device for a 1GB storage-buffer binding and
-    // quietly settles for 128MB where it cannot have one - an eighth of the
-    // binding, so the same matrix multiply becomes eight times as many
-    // dispatches. That is the shape of a machine where one decision will not
-    // finish in three minutes while the same model elsewhere does a whole
-    // instruction in twelve seconds: a cliff, not a slope, and nothing in
-    // this extension can climb it.
+    // WebLLM falls back to a 128 MB storage binding where 1 GB is unavailable,
+    // making each matrix multiply eight times as many dispatches.
     if (gpu.maxStorageMB != null && gpu.maxStorageMB < 1024) {
       // Ninety characters, and the flag is the part that has to survive.
       throw new Error(`storage binding ${gpu.maxStorageMB}MB, WebLLM wants 1024MB`
         + " - try chrome://flags/#enable-unsafe-webgpu");
     }
-    // An Intel Chrome on an Apple GPU. It runs, it reports a real Metal
-    // adapter, it loads weights at full speed off disk - and every model it
-    // drives is twenty to thirty times slow, including a 1.5B that has no
-    // business being slow anywhere. Nothing else here would catch it: the
-    // user agent of every Mac Chrome says "Intel Mac OS X" whatever it was
-    // built for.
+    // An Intel build of Chrome on an Apple GPU runs every model twenty to thirty
+    // times slower; the user agent cannot tell.
     if (gpu.arch === "x86" && /apple/i.test(String(gpu.describedAs || ""))) {
       throw new Error("an Intel build of Chrome on an Apple GPU, so it is running"
         + " translated and every model will be tens of times slower."
         + " Install the Apple Silicon (arm64) build of Chrome");
     }
-    // Weights against memory. Chrome caps its figure at 8GB, so this can
-    // only catch the clear cases - but a machine reporting 4GB being asked
-    // to hold five gigabytes of weights is a clear case, and it is invisible
-    // in every other line here.
-    // The memory figure is reported and not judged. Chrome caps it at 8, so a
-    // laptop with 8GB and a workstation with 64 are indistinguishable here -
-    // and a rule that fired on 8 would fail every capable machine this runs
-    // on to catch the one that cannot cope. Seven explanations have already
-    // been built on this machine's description of itself and all seven were
-    // wrong; the measurement below is what settles it, and it is the model
-    // speed line rather than anything inferred from hardware.
+    // Memory is reported, not judged: Chrome caps it at 8 GB, so the speed line
+    // is what settles whether the model is usable.
     return [gpu.describedAs || "hardware adapter",
       gpu.maxBufferMB ? `buffer ${gpu.maxBufferMB}MB` : null,
       gpu.maxStorageMB ? `storage ${gpu.maxStorageMB}MB` : null,
@@ -11662,23 +8808,13 @@ async function runDiagnostics() {
       gpu.arch ? `${gpu.arch} build` : null]
       .filter(Boolean).join(" · ");
   }, { optional: true });
-  // Which model was asked for, beside which one is loaded. Two switches to a
-  // smaller model appeared to do nothing and there was no way to see that
-  // from here - the panel reported what had loaded and never what had been
-  // chosen, so a setting that was not taking effect looked exactly like a
-  // model that was simply slow.
+  // Which model was chosen, beside which is loaded.
   await step("model chosen", async () => {
     const { llmModelId } = await chrome.storage.local.get("llmModelId");
-    // Named from the registry. This said "Llama 3.2 3B" long after the
-    // default became the 8B, so the one diagnostic somebody runs to find
-    // out what is loaded was telling them about a different model.
+    // Named from the registry.
     if (!llmModelId) return `none set - using the default, ${modelName(WC_DEFAULT_MODEL)}`;
     const st = await modelStatus({ maxAgeMs: 0 });
-    // Only what is actually running. Status reports the model that *would*
-    // load when none has, so this compared the choice against a default and
-    // announced a mismatch while the line above it said "not started" -
-    // nothing was loaded at all. It also told people to say "use qwen",
-    // which is not the model they had chosen.
+    // A mismatch only against a model actually running.
     const running = st && (st.ready || st.loading) ? st.model : null;
     if (running && running !== llmModelId) {
       throw new Error(`${modelName(llmModelId)} was chosen but ${modelName(running)} is`
@@ -11687,14 +8823,8 @@ async function runDiagnostics() {
     return `${modelName(llmModelId)}${running ? " · loaded"
       : st && st.loading ? " · loading" : " · loads on next use"}`;
   }, { optional: true });
-  // Whether the model somebody chose can run on the machine they chose it
-  // on. Nothing anywhere said this: a 5GB model picked on a 4GB machine
-  // loaded, paged, and came back as "one decision takes 180s", which reads
-  // as the extension being slow rather than as the choice being impossible.
-  //
-  // It reports and never acts. Substituting a smaller model here is what an
-  // earlier version did, silently, and a card then credited an answer to a
-  // model that was never loaded.
+  // Whether the chosen model can run on this machine. It reports and never
+  // switches models.
   await step("model fits this machine", async () => {
     const st = await modelStatus({ maxAgeMs: 0 });
     const gpu = st && st.gpu;
@@ -11709,13 +8839,8 @@ async function runDiagnostics() {
       + (best && best.id !== id
         ? ` ${best.name} is the largest that does - say "use ${best.aliases[0]}"` : ""));
   }, { optional: true });
-  /* Whether the prompt is being narrowed, which decides what a turn costs.
-   *
-   * A live 3B run sent twelve hundred tokens on every action - the whole
-   * control list - because the shortlist embedder was never loading and
-   * nothing said so. At the prefill rate that machine measured, that is
-   * about fifteen seconds of every answer spent on controls the request had
-   * nothing to do with. It was invisible: no error, no card, just slow.
+  /* Whether the prompt is narrowed by the shortlist, which decides what a turn
+   * costs.
    */
   await step("shortlist", async () => {
     if (embedderIsOut()) {
@@ -11725,12 +8850,8 @@ async function runDiagnostics() {
     const inv = await invokeOnActiveTab("inventory", [{ includeHidden: true }]).catch(() => ({ ok: false }));
     const controls = inv.ok ? controlsForModel(inv.result) : [];
     if (controls.length <= 18) return `not needed - ${controls.length} controls on this page`;
-    // Reported, never provoked. Asking rankByMeaning here would try to load
-    // a 1023MB embedder beside a model already holding most of the memory -
-    // and it did: the run that first showed this line also reported the
-    // planner at 1.3 tokens a second, a figure nothing else in that same
-    // run came close to. A diagnostic that causes the fault it measures is
-    // worse than no diagnostic, because the number it prints is its own.
+    // Reported, never provoked: loading the embedder here would cause the
+    // slowness it measures.
     if (!meaningCache.vectors) {
       return `${controls.length} controls, no shortlist yet - the whole list goes to the model`
         + " until the embedder has loaded once, which is most of what a turn costs";
@@ -11745,12 +8866,8 @@ async function runDiagnostics() {
   });
 
   const failed = steps.filter((x) => x.state === "failed");
-  // "n/a" is for a thing that does not apply here, not for a thing that is
-  // broken. This said "All checks passed · everything this extension needs
-  // is working here" on a machine whose model could not produce twelve
-  // tokens in sixty seconds, because the model checks were all marked
-  // optional and an optional failure is reported as "n/a". A green headline
-  // over a dead model is worse than no headline.
+  // A failed model check is not "n/a", so the headline never says all is well
+  // over a dead model.
   const unusable = steps.filter((x) => x.state === "n/a"
     && /^(model speed|graphics card|local model|model chosen)$/.test(x.name));
   const worst = failed[0] || unusable[0];
@@ -11777,24 +8894,10 @@ async function runDiagnostics() {
 }
 
 /* ---------------------------------------------------------------------------
- * Following the site to the answer.
- *
- * Everything above is one step: pick a tool, run it, report. But a site is
- * not one step. "Smith river discharge" on a California water portal is
- * there - behind a River Forecast link, then a river, then its table - and a
- * single-step planner cannot reach it. It read the front page, found no
- * discharge, and answered from a national API instead: correct data about
- * nine rivers in nine states, when the site in front of it had the one that
- * was meant.
- *
- * So: look, move, look again. Reading a linked page rather than clicking it
- * matters - readUrl fetches same-origin HTML without navigating, so nothing
- * the person was looking at is disturbed, several candidates can be tried,
- * and a wrong guess costs nothing but a fetch.
- *
- * Bounded hard. Depth and breadth are small, every page is visited once, and
- * a link only gets followed if its own words overlap the question - an
- * unbounded crawl of a government site is not a feature.
+ * Following the site to the answer: look, move, look again. Linked pages are
+ * read with readUrl (same-origin, no navigation), so nothing on screen is
+ * disturbed. Bounded: shallow, each page once, and only links whose words
+ * overlap the question.
  */
 function scoreLink(label, words) {
   const text = String(label || "").toLowerCase();
@@ -11864,12 +8967,7 @@ async function followToAnswer(instruction, { wants, agg, place, maxPages = 6, ma
   const byLink = here.ok ? await walk(here.result.links || [], 1) : null;
   if (byLink) return byLink;
 
-  // Links only reach what a site chose to link, and a data portal mostly
-  // does not link its data - CDEC has a Smith River gauge and no page that
-  // says so, because you are meant to search for it. So: use the site's own
-  // search. A GET form is a URL with blanks in it and can be fetched without
-  // the page moving; a POST form cannot, and is offered rather than done,
-  // because submitting it navigates away from what someone was looking at.
+  // Then the site's own search: a GET form can be fetched without navigating.
   const subject = place || words.filter((w) => !AGGREGATE_WORDS.has(w)).join(" ");
   if (!subject) return null;
   const targets = await invokeOnActiveTab("searchTargets", []).catch(() => ({ ok: false }));
@@ -11893,27 +8991,14 @@ async function followToAnswer(instruction, { wants, agg, place, maxPages = 6, ma
     return null;
   }
 
-  // Only a POST search exists, which cannot be fetched. Submitting it would
-  // navigate - and this is a question about data, not an instruction to do
-  // anything. Someone asking what the discharge is has not asked to be taken
-  // somewhere, and offering to move their page instead of answering was the
-  // wrong trade even before it landed them on a 404.
-  //
-  // Driving a site's search is a fine thing to do when that is what was
-  // asked for. It is not a fine thing to do instead of answering.
+  // Only a POST search: not submitted, since that navigates and this is a
+  // question, not an instruction.
   return null;
 }
 
-// Reworded instructions for controls these sites actually carry, written so
-// that the words in them are NOT the words on the control - which is the
-// whole question. A keyword scorer matches labels, so it can only reach a
-// control someone happened to phrase the request after; a model is supposed
-// to map what was meant onto what is there. That claim has never been
-// measured against the scorer on the same pages, and every argument about
-// whether the model earns its place has been anecdote until now.
-//
-// Each case names its target by label and lists asks that mean it. Only the
-// cases whose target is on the page in front of you are run.
+// Benchmark cases: reworded asks for controls these sites carry, phrased so
+// the words are not the control's. Only cases whose target is on the open page
+// run.
 const PARAPHRASE_CASES = [
   { target: "gage height",
     asks: ["show me the water level", "how high is the river", "plot the stage",
@@ -11946,42 +9031,16 @@ const PARAPHRASE_CASES = [
       "more about this gauge"] },
 ];
 
-// Both planners choose, neither acts. A benchmark that pressed things would
-// change the page it is measuring and could not be run twice, and comparing
-// outcomes on a page that moves underneath you measures the page as much as
-// the planner. What is in question is the choice, so the choice is what is
-// recorded.
-// One clause, one control named word for word: act on it and report. The
-// same certainty the single-instruction fast paths use, made available to
-// the sequence runner - "click 1 year and enable continuous data" turned on
-// 1 year and then reported that it could not tell whether the second half
-// had worked, on a checkbox the clause named exactly and which the same
-// words on their own set without trouble.
-// "search X", carried out on the page's own search box.
-//
-// This lived inline in the single-instruction path behind a
-// splitIntoSteps(...).length === 1 guard, so "search arizona" worked on its
-// own and the identical words inside a sequence reported "nothing on this
-// page matched". A clause is a clause; the sequence being able to do less
-// than its own clauses is the sequence being wrong.
+// Benchmark planners choose; neither acts.
+// SEARCH_CLAUSE: "search X" on the page's own search box, in a sequence as on
+// its own.
 const SEARCH_CLAUSE =
   /^\s*(?:please\s+)?(?:search|find|look\s*up|search\s+for)\s+(?:for\s+)?(.+?)\s*$/i;
 
-// Can this clause be done without asking anybody? Resolving only - nothing
-// is pressed here, because a caller has to be able to find out that clause
-// three is unclear before it has carried out clauses one and two.
-//
-// Certain means one of two things: the clause is a search, or its words name
-// exactly one control on the page and no other. Anything else - two controls
-// answering to the name, a control that only opens a panel, a phrase naming
-// nothing - is a decision, and decisions are the model's.
-/* What a request excludes, if the control in hand is it.
- *
- * "X rather than Y", "X instead of Y", "X but not Y". Judged on meaning as
- * well as words - "the flow" names nothing on a gauge page, whose control
- * says Discharge - and only where the control is not also what was asked
- * for, so "discharge rather than the old discharge chart" is not refused
- * for mentioning discharge twice.
+// Can this clause be done without asking? Resolving only, nothing pressed:
+// certain means a search, or words naming exactly one control.
+/* What a request excludes ("X rather than Y"), by meaning as well as words,
+ * unless the control is also what was asked for.
  */
 const RULED_OUT = /\b(?:rather\s+than|instead\s+of|but\s+not|and\s+not|not\s+the)\s+(.+?)(?=[,.;!?]|\s+(?:and|then)\s|$)/i;
 function ruledOutBy(goal, target) {
@@ -12006,9 +9065,8 @@ function ruledOutBy(goal, target) {
   return alsoWanted ? null : excluded;
 }
 
-/* The names of things in a request: acronyms (NIDIS, HEFS, DSCI), a word
- * capitalised mid-sentence (Atlas), and anything carrying a digit (14, D3),
- * with a capitalised word and the number after it kept together.
+/* The names of things in a request: acronyms, mid-sentence capitals, and
+ * words with digits.
  */
 function namedTermsIn(text) {
   const words = String(text || "").split(/\s+/).filter(Boolean);
@@ -12027,34 +9085,18 @@ function namedTermsIn(text) {
   return out;
 }
 
-/* The one control whose whole name is in the request.
- *
- * "show the previous week's drought map" has every word of Previous Map in
- * it and every word of nothing else; "show the drought map for the
- * Southeast" likewise names Southeast. A 3B shown Previous Map first in its
- * list still chose Compare Two Weeks, three times in one run, and wandered
- * to the Maps menu for the Southeast. When the words already name one
- * control completely there is nothing to decide.
- *
- * Guarded, because the same reading also finds things it must not press -
- * previewed against all hundred prompts before it was written: "the map
- * layers panel" contains the map canvas's own name, "the state list"
- * contains a dropdown's, "the time span" a door that only opens a panel. So:
- * pressable things only (no regions, lists, boxes or doors), a one-word name
- * only where that word is rare on the page, the most complete name only, and
- * exactly one of those or nothing.
+/* The one control whose whole name is in the request. Guarded: pressable
+ * things only (no regions, lists, boxes or doors), a one-word name only where
+ * rare on the page, the most complete name only, and exactly one.
  */
 function wholeNameIn(clause, controls) {
   const asked = new Set(meaningfulWords(clause));
   if (!asked.size) return null;
   const labelsHere = (controls || []).map((c) => String(c.label || "").toLowerCase());
-  // A door is the thing asked for - "the previous week's map" is the Previous
-  // Map tab - except where the request carries a value, which is what the
-  // panel behind the door is for: "the last 14 days" names Change time span
-  // and needs the 14 typed in after it.
+  // A door is the thing asked for, unless the request carries a value for the
+  // panel behind it.
   const carriesValue = /\d/.test(String(clause));
-  // A lone word that every interface has names nothing in particular. "open
-  // the data and maps menu" contains Menu, the mobile menu button.
+  // A lone generic word ("menu") names nothing in particular.
   const GENERIC_ONE = /^(?:menu|menus|page|site|home|close|more|back|next|go|submit|ok|cancel|search|map|maps|data|list|view|panel|tab|link|button|here)$/;
   const pressable = (c) => {
     const kind = String(c.kind || "").toLowerCase();
@@ -12066,15 +9108,11 @@ function wholeNameIn(clause, controls) {
     return true;
   };
   const hits = [];
-  // More than one thing asked: "click Learn More, compare the last two weeks,
-  // and summarize the difference" names Learn More completely and then asks
-  // for two more things, which pressing Learn More and stopping would drop.
+  // More to do after it: not settled here.
   const MORE_TO_DO = /\b(?:compare|summari[sz]e|explain|describe|tell|calculate|count|report|read|analy[sz]e|find|then|also)\b/i;
   for (const c of controls || []) {
     if (!pressable(c)) continue;
-    // A toggle carries a state, and "hide graph details" when they are
-    // already hidden must not reopen them; the path that reads states
-    // decides those. A tab already open is already what was asked for.
+    // Toggles and open tabs are left to the paths that read state.
     if (/^(?:show|hide|expand|collapse|open|close)\b/i.test(String(c.label || "").trim())) continue;
     if (c.expanded === true) continue;
     const words = meaningfulWords(String(c.label || ""));
@@ -12091,22 +9129,14 @@ function wholeNameIn(clause, controls) {
   if (!hits.length) return null;
   const best = Math.max(...hits.map((h) => h.n));
   const top = hits.filter((h) => h.n === best);
-  // The one on screen over a namesake behind a door: NCEI has a CSV link
-  // under its chart and another inside a closed API dialog.
+  // The visible one over a hidden namesake.
   const shown = top.filter((h) => !h.c.hidden);
   return top.length === 1 ? top[0].c : shown.length === 1 ? shown[0].c : null;
 }
 
-/* The one of several identical buttons whose section the request names.
- *
- * USGS repeats "Show these data types" five times, once per collection, and
- * the inventory tells them apart by their section: "Show these data types
- * (Peak measurements)". Asked to "show the peak measurements", a 3B pressed
- * a field-measurements table row instead - the request names the section
- * completely and nothing else does. wholeNameIn skips labels that start
- * with Show or Hide, because pressing a toggle can undo a state that is
- * already right; here the label is the state - it says Show while the
- * section is closed - so the request's verb has to match the label's.
+/* The one of several identical buttons whose section the request names
+ * ("Show these data types (Peak measurements)"), when the request's verb
+ * matches the label's.
  */
 function sectionQualifierIn(clause, controls) {
   const asked = new Set(meaningfulWords(clause));
@@ -12124,35 +9154,18 @@ function sectionQualifierIn(clause, controls) {
     if (!labelVerb || !verbs.some((v) => verbFamily(v) === labelVerb)) return false;
     const words = meaningfulWords(p.section);
     if (!words.length || !words.every((w) => asked.has(w))) return false;
-    // And nothing else. "Show the field measurements on the graph" names the
-    // Field measurements section too, but "graph" says it means the graph's
-    // own Field measurements switch - a different control altogether.
+    // And nothing else ("on the graph" means a different control).
     const own = new Set([...words, ...meaningfulWords(p.generic)]);
     return [...asked].every((w) => own.has(w) || verbFamily(w));
   });
   return hits.length === 1 ? hits[0] : null;
 }
 
-/* The one control on this page that offers the span a clause asks for.
- *
- * "set it to thirty days" and "give me a year of record" name a span, and a
- * page carrying 7 days, 30 days and 1 year has exactly one answer to each.
- * A lone request like that was already pressed without asking anybody; the
- * same words as the first half of a chain went to the model, where a 3B
- * read "a year of record" as a checkbox called Field measurements. What
- * makes it certain is the page, not where the clause sits in a sentence.
- * A question or a condition is never certain.
+/* The one control offering the span a clause asks for. Never for a question
+ * or a condition.
  */
-// A time named as a point to compare against, not a window to show. "the
-// same span from last year" has "year" in it and wants the prior-year
-// overlay; "side by side with last week" wants a comparison. Read as spans,
-// both pressed a time-window button nobody had asked for.
-// "this week's map" is the current map, not seven days of one: on
-// droughtmonitor "bring me back to this week's map" pressed Weekly Drought
-// Indices as the one control covering a week.
-// A step through time is not a window either. On NOHRSC "go back one day"
-// pressed the animation's One Day link as the control covering a day, when
-// the page's back arrow beside the date was the step asked for.
+// Not a span: a point to compare against ("last year"), "this week's map",
+// or a step through time ("back one day").
 const A_STEP_IN_TIME =
   /\b(?:back|backward|backwards|forward|forwards|ahead|earlier|later)\s+(?:by\s+)?(?:a|an|one|1)\s+(?:day|week|month|year|hour)\b|\b(?:a|an|one|1)\s+(?:day|week|month|year|hour)\s+(?:back|backward|backwards|forward|forwards|ahead|earlier|later)\b|\b(?:go|step|move|jump|skip|advance)\s+(?:back\s+|forward\s+|ahead\s+)?(?:to\s+)?(?:the\s+)?(?:previous|next|prior|following)\s+(?:day|week|month|year|hour)\b|\b(?:next|following)\s+day\b/i;
 // A request to go back or forward a page, not the word "back" inside one.
@@ -12164,12 +9177,8 @@ const backNotAsked = (tool, request) => /^page(?:Back|Forward)$/.test(String(too
 const A_MOMENT_NOT_A_SPAN =
   /\bthis\s+(?:week|month|year)(?:'s|s)?\b|\btoday'?s?\b|\blatest\b|\b(?:from|with|since|against|than|versus|vs\.?|to|as)\s+(?:the\s+)?(?:last|previous|prior)\s+(?:week|month|year)\b|\b(?:a|one|two|\d+)\s+(?:weeks?|months?|years?)\s+ago\b|\bthis\s+time\s+last\b|\bsame\s+(?:span|period|time|window|dates?)\b/i;
 
-/* A control that sets a window of time, rather than one that merely has a
- * period in its name. "7 days", "30 days", "1 year", "past month" set a
- * window; "Weekly Drought Indices" is a product that happens to be weekly,
- * and was pressed as the answer to "this week's map". A window names an
- * amount - a number, or past/last and a unit - and a frequency word alone
- * is not one.
+/* A control that sets a window of time (a number or past/last and a unit),
+ * not one with a period in its name.
  */
 function setsATimeWindow(label) {
   const t = String(label || "");
@@ -12178,9 +9187,7 @@ function setsATimeWindow(label) {
   return /\d/.test(t) || /\b(?:past|last|previous|prior|one)\s+(?:day|week|month|year)s?\b/i.test(t);
 }
 
-// A request names a span only where it names a unit. "show the daily data
-// types" read as one day, found no 1-day button, and typed 1 into the "Days
-// before today" box - "daily" describes which data, not how much of it.
+// A request names a span only with a unit ("daily" is not one day).
 const NAMES_A_UNIT = /\b(?:days?|weeks?|months?|years?|fortnight)\b/i;
 
 function soleSpanControl(clause, controls) {
@@ -12196,15 +9203,8 @@ function soleSpanControl(clause, controls) {
   return spans.length === 1 ? spans[0] : null;
 }
 
-/* A ZIP code, and the box that takes one.
- *
- * "get the forecast for ZIP code 10001" was taken by the place lookup, which
- * does not know ZIP codes and said so, while weather.gov had a box labelled
- * "Enter Your City, ST or ZIP Code" on the page. A five-digit code and a box
- * asking for a ZIP is as unambiguous as the date fields already are. Two
- * such boxes - weather.gov has one in its header and one in its sidebar -
- * are told apart by the request's own words ("the local forecast box"), and
- * a tie is left for the model.
+/* A ZIP code and the box asking for one; two such boxes are told apart by the
+ * request's words, and a tie goes to the model.
  */
 function zipBoxFor(text, controls) {
   const zip = (String(text || "").match(/\b(\d{5})(?:-\d{4})?\b/) || [])[1];
@@ -12231,15 +9231,9 @@ async function fillZipAndSend(routeGlobal, box, zip) {
   return sent || { ok: false, error: "could not submit the box" };
 }
 
-/* The button a step made usable, pressed as part of that step.
- *
- * Choosing a radar site on a picker highlights it and enables "Select
- * Radar"; nothing happens until that is pressed, and "set the year" after
- * it found no year to set. Apply, Go, Run, Submit after a choice is how most
- * apps are built. A button is pressed here only if the step itself made it
- * usable - disabled or out of sight before, usable after - and either its
- * words are all in the step ("Select Radar" in "select the miami radar") or
- * it is the only one that appeared and is named like a confirmation.
+/* The button a step made usable (disabled or hidden before, usable after),
+ * pressed as part of the step: when its words are all in the step, or it is
+ * the only one that appeared and reads like a confirmation.
  */
 const CONFIRMISH = /^\s*(?:select|apply|go|submit|ok|okay|confirm|load|run|next|continue|update|search|proceed|done|get)\b/i;
 function usableButtons(inv) {
@@ -12251,8 +9245,7 @@ async function pressConfirmIfRevealed(routeGlobal, clause, before) {
   if (!before) return null;
   const after = await invokeOnActiveTab("inventory", [{ includeHidden: true }]).catch(() => null);
   const was = new Set(usableButtons(before).map((c) => c.selector));
-  // Not a link away: after the Fire and Smoke Map switch, "Open in the Fire
-  // and Smoke Map" appeared - a link to another site - and was pressed.
+  // Not a link away.
   const fresh = usableButtons(after).filter((c) => !was.has(c.selector) && !c.elsewhere && !leavesThePage(c));
   debugLog(`[chain] after "${clause}": ${fresh.length} button(s) became usable${fresh.length ? " - " + fresh.map((c) => c.label).slice(0, 4).join(" / ") : ""}`);
   if (!fresh.length) return null;
@@ -12268,10 +9261,8 @@ async function pressConfirmIfRevealed(routeGlobal, clause, before) {
   return ran && ran.ok !== false ? pick : null;
 }
 
-/* "Select the radar" straight after "search for new orleans" is the radar
- * the search turned up. An unnamed step - the verb and a kind word, or
- * "it" - after a search is resolved against what is on screen now and
- * carries the search's words: one such control, and that is the one.
+/* An unnamed pick right after a search ("select the radar") is the result
+ * the search turned up: exactly one such control.
  */
 const UNNAMED_PICK = /^\s*(?:please\s+)?(?:select|click|choose|pick|open|press|tap|take)\s+(?:on\s+)?(?:the|that|this|its|it)?\s*(?:first\s+|top\s+|matching\s+|found\s+|only\s+)?(?:[a-z]+)?\s*$/i;
 async function pickSearchResult(routeGlobal, clause, lastSearch) {
@@ -12283,17 +9274,12 @@ async function pickSearchResult(routeGlobal, clause, lastSearch) {
   const carries = all.filter((c) => !c.hidden && !c.disabled && c.label
     && !TEXT_INPUT_KINDS.has(String(c.type || c.kind || "").toLowerCase())
     && want.every((w) => wordMatchesText(w, String(c.label).toLowerCase())));
-  // Named or not. "Select the miami radar" after searching miami is the
-  // result too: every word of the step that names anything on the page
-  // has to be on the result, and words naming nothing ("radar") are the
-  // kind of thing it is.
+  // A named one too: every word that names something on the page must be on
+  // the result.
   let hits = carries;
-  // Nothing carries every word: "open the first result" after a search for
-  // folsom reservoir, whose first result is "Folsom Lake Daily Storage".
-  // The results are what the search added, less the page's own furniture -
-  // paging, sorting, the search controls - and the first of them in page
-  // order is the first result. A 3B handed this pressed "Search" and
-  // "Advanced Search" as the first result.
+  // Nothing carries every word ("open the first result"): the results are what
+  // the search added, less paging, sorting and search controls; the first in
+  // page order is the first result.
   let relaxed = false;
   if (!carries.length && UNNAMED_PICK.test(clause) && lastSearch.before) {
     const was = new Set(lastSearch.before);
@@ -12312,14 +9298,12 @@ async function pickSearchResult(routeGlobal, clause, lastSearch) {
   }
   if (!relaxed && !UNNAMED_PICK.test(clause)) {
     const said = meaningfulWords(String(clause).replace(CLAUSE_LEAD, "")).filter((w) => w.length > 2 && !verbFamily(w) && !CONTROL_VERB.test(w));
-    // Words no result carries are the kind of thing it is: "radar" in
-    // "select the miami radar" is on the search box, not on KAMX - Miami.
+    // Words no result carries say what kind of thing it is.
     const naming = said.filter((w) => carries.some((c) => wordMatchesText(w, String(c.label).toLowerCase())));
     if (!naming.length) return null;
     hits = carries.filter((c) => naming.every((w) => wordMatchesText(w, String(c.label).toLowerCase())));
   }
-  // The same result twice - a row and the button inside it - is one result.
-  // The real control first: a button or link over the wrapper it sits in.
+  // A row and the button in it are one result; the real control first.
   const byLabel = new Map();
   for (const h of hits) {
     const k = String(h.label).toLowerCase().replace(/\s+/g, " ").trim();
@@ -12334,15 +9318,13 @@ async function pickSearchResult(routeGlobal, clause, lastSearch) {
   return { control: distinct[0], ran };
 }
 
-/* "Set the year to 2023", "switch distance units to miles", "pick the first
- * day listed": a list named by the words before "to", an option named by
- * the words after it, with no model in the loop. One list and one option,
- * or nothing: two lists called Name is the ambiguity the model is for.
+/* "Set the year to 2023", "pick the first day listed": a list named by the
+ * words before "to" and an option by the words after, without a model. One
+ * list and one option, or nothing.
  */
 const SET_TO = /^\s*(?:please\s+)?(?:set|switch|change|put|turn|make|adjust|move)?\s*(?:the\s+)?([a-z][a-z0-9\s()?.-]{1,40}?)\s+to\s+(.+?)\s*$/i;
 const NTH_OF = /^\s*(?:please\s+)?(?:pick|select|choose|take)\s+(?:the\s+)?(first|last|top|bottom)\s+(?:available\s+|listed\s+)?([a-z][a-z0-9\s()?.-]{1,40}?)(?:\s+(?:listed|available|shown|option|in\s+the\s+list))?\s*$/i;
-// The words of a list's name, verbs and all: "Type" and "Name" are lists
-// here, whatever else those words are elsewhere.
+// A list's name words, verbs included ("Type" and "Name" are lists here).
 const LIST_STOP = new Set(["the", "a", "an", "to", "of", "for", "in", "on", "at", "it", "its", "this", "that", "my", "and", "or"]);
 const LIST_TYPE = /^(?:select(?:-one|-multiple)?|combobox|listbox)$/i;
 const listWords = (s) => String(s || "").toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 1 && !LIST_STOP.has(w));
@@ -12368,12 +9350,9 @@ function optionNamed(control, value) {
   }
   return hit.length === 1 ? hit[0] : null;
 }
-/* The one switch or list item named outright by a value. "Filter to
- * arizona" was typed into a Quick Filter box beside an Arizona box to tick,
- * "select texas in the state list" into the list's own search box: both
- * narrow what is shown and choose nothing. Names compared whole, less a
- * trailing count or note in brackets, "Arizona (12)". Several of the same
- * name are told apart by the words of the list the step names.
+/* The one switch or list item named outright by a value ("filter to
+ * arizona" ticks Arizona, not a filter box). Names compared whole, less a
+ * trailing "(12)"; duplicates told apart by the list the step names.
  */
 const NAME_BASE = (l) => String(l || "").toLowerCase().replace(/\s*\([^)]*\)\s*$/, "").replace(/[^a-z0-9]+/g, " ").trim();
 function soleNamed(all, value, listWordsSaid = []) {
@@ -12396,15 +9375,11 @@ function soleNamed(all, value, listWordsSaid = []) {
   const c = hits[0];
   return { control: c, press: /^(?:checkbox|radio|switch)$/.test(kindOf(c)) ? "check" : "click", label: c.label };
 }
-/* A value chosen on something that is not a list: a basemap picker that is
- * a button opening a gallery, a state list of links. "Select Named Rivers"
- * on "Basemap: Basic" went to setSelect and failed, "not a <select>". The
- * value is picked where it shows; where it does not yet, the control is
- * opened once - not when already open, which would shut it - and looked at
+/* A value chosen on something that is not a list (a gallery button, a list of
+ * links): picked where it shows, or the control opened once and looked at
  * again.
  */
-// Anything without options of its own, whatever role it claims: NCEI's
-// site menu is a <ul role="combobox">, and setSelect on it failed.
+// Anything without options of its own, whatever role it claims.
 function holdsNoList(c) {
   return !(c.options || []).length && !/^select/i.test(String(c.type || c.tag || ""));
 }
@@ -12437,11 +9412,10 @@ async function pickFromOpened(routeGlobal, opener, value) {
 const FILTER_TO = /^\s*(?:please\s+)?(?:show\s+only|only\s+show|filter(?:\s+(?:it|them|results|the\s+results|the\s+list))?\s+(?:to|by|for|on)|limit\s+(?:it\s+|them\s+|results\s+|the\s+results\s+)?to|narrow\s+(?:it\s+|them\s+|results\s+)?(?:down\s+)?to|restrict\s+(?:it\s+|results\s+)?to)\s+(.+?)\s*$/i;
 const IN_LIST = /^\s*(?:please\s+)?(?:select|pick|choose|tick|check|click)\s+(?:the\s+)?(.+?)\s+(?:in|from|on|under)\s+(?:the\s+)?(.+?)\s+(?:list|menu|dropdown|drop-down|picker|panel|filters?|options)\s*$/i;
 const AS_NTH = /^\s*(?:please\s+)?(?:(?:choose|select|pick|set|use|put|make)\s+)?(.+?)\s+(?:as|for)\s+(?:the\s+)?(first|second|third|fourth|last|1st|2nd|3rd|4th)(?:\s+(?:one|option|choice|[a-z][a-z0-9\s-]{0,30}))?\s*$/i;
-/* "Define a custom base period from 1991 to 2020": the rest of the step
- * done first - here a box that unlocks the period's fields - and then the
- * start and end boxes it belongs with, the pair nearest the control the
- * step named. With nothing named, the only pair, or the one whose names
- * share a word with the step. A guess between pairs is not made.
+/* "from 1991 to 2020": the rest of the step first (often a box unlocking the
+ * fields), then the start and end boxes nearest the named control. With
+ * nothing named, the only pair, or the one sharing a word with the step. No
+ * guess between pairs.
  */
 const RANGE_IN = /^(.*?)\s*\b(?:from|between)\s+(\d{4}(?:[-/]\d{1,2}){0,2})\s*(?:to|and|through|until|-|\u2013)\s*(\d{4}(?:[-/]\d{1,2}){0,2})\b\s*(.*)$/i;
 const RANGE_START = /^\s*(?:start|from|begin|beginning|first)\b/i;
@@ -12474,15 +9448,13 @@ async function runRange(routeGlobal, { rest, from, to }) {
   const at = anchor ? all.findIndex((c) => String(c.label || "") === String(anchor)) : -1;
   debugLog(`[range] "${rest}" ${from}-${to}: anchor ${anchor || "none"} at ${at}; pairs ${pairs.map((p) => `${p.start.c.label}/${p.end.c.label}@${p.start.i}`).join(", ")}`);
   if (at >= 0) {
-    // What unlocks a pair comes before it: the first pair after the control,
-    // or else the last one before it.
+    // What unlocks a pair comes before it.
     const after = pairs.filter((p) => p.start.i > at);
     pick = after.length ? after[0] : pairs.filter((p) => p.end.i < at).pop() || null;
   } else if (pairs.length === 1 && !restWords.length) pick = pairs[0];
   else {
     const said = meaningfulWords(rest).filter((w) => w.length > 2);
-    // Words the step names that are not the pair's own wording do not count:
-    // every pair is a start and an end.
+    // Start/end words do not count toward naming a pair.
     const fits = pairs.filter((p) => said.filter((w) => !RANGE_START.test(w) && !RANGE_END.test(w))
       .some((w) => wordMatchesText(w, `${p.start.c.label} ${p.end.c.label}`.toLowerCase())));
     if (fits.length === 1) pick = fits[0];
@@ -12500,19 +9472,15 @@ async function runRange(routeGlobal, { rest, from, to }) {
   }
   return { changed: true, label: `${pick.start.c.label} ${from}, ${pick.end.c.label} ${to}` };
 }
-// "Close the intro", "dismiss the popup": the close button of the dialog
-// that is open. One inside a dialog over one elsewhere - the sidebar has a
-// close icon of its own - and one only.
+// "Close the intro": the open dialog's close button, preferred over one
+// elsewhere, and only one.
 const DIALOG_NOUN = "(?:intro(?:duction)?|pop-?up|dialog(?:ue)?|modal|welcome(?:\\s+(?:screen|message|pop-?up|box))?|banner|splash(?:\\s+screen)?|overlay|notice|message|window|box|disclaimer|warning|info(?:rmation)?(?:\\s+box)?)";
 // Two of them too: "close the disclaimer popup".
 const CLOSE_DIALOG = new RegExp(`^\\s*(?:please\\s+)?(?:close|dismiss|exit|hide|get\\s+rid\\s+of|accept)\\s+(?:the\\s+|this\\s+|that\\s+)?${DIALOG_NOUN}(?:\\s+${DIALOG_NOUN})?\\s*$`, "i");
-// What a dialog that wants agreeing to is closed with: FIRMS's disclaimer has
-// no x, only "OK, I Understand".
+// A dialog that wants agreement closes with "OK, I Understand".
 const ACKNOWLEDGE = /^\s*(?:ok(?:ay)?|got\s+it|i\s+understand|i\s+agree|agree|accept|continue|ok,?\s+i\s+(?:understand|agree|accept))\b[\s.!]*$/i;
-// "Go to the next page of the table": a pager's own control, named for the
-// page it goes to - "Next page", "Go to the next page" - or, where it is the
-// only one, a bare "Next". Asked of a 3B, Colorado's grid got "More pages",
-// the ellipsis that jumps ten ahead.
+// "Next page of the table": the pager's own next control, or a bare "Next"
+// where it is the only one.
 const PAGER_ASK = /^\s*(?:please\s+)?(?:(?:go|jump|skip|move|turn)\s+to\s+|show\s+|open\s+|click\s+|press\s+)?(?:the\s+)?(next|previous|prev|first|last)\s+page\b(?:\s+(?:of|in)\s+(?:the\s+)?(?:table|results|list|data|records|items|grid|rows|stations))?\s*$/i;
 function pagerControl(clause, all) {
   const m = String(clause).match(PAGER_ASK);
@@ -12528,8 +9496,7 @@ function pagerControl(clause, all) {
   if (!pick.length || new Set(pick.map((c) => flat(c.label))).size !== 1) return null;
   return { control: pick[0], press: "click", label: pick[0].label };
 }
-// "Type sacramento in the city box", "enter 95814 into the zip code field":
-// the words go into the one box whose name the request gives.
+// "Type X in the city box": the one box the request names.
 const TYPE_INTO = /^\s*(?:please\s+)?(?:type|enter|put|write|fill\s+in)\s+["'\u201c]?(.+?)["'\u201d]?\s+(?:in|into)\s+(?:the\s+)?(.+?)(?:\s+(?:box|field|bar|input))?(?:\s*,?\s*(?:and|then)\s+(?:press|click|hit)\s+(go|enter|search|submit))?\s*$/i;
 function typeIntoNamedBox(clause, all) {
   const m = String(clause).match(TYPE_INTO);
@@ -12560,8 +9527,7 @@ function setToPlan(routeGlobal, clause, all) {
     const rest = `${range[1]} ${range[4]}`.trim();
     return { range: { rest, from: range[2], to: range[3] }, label: `${rest ? rest + ": " : ""}${range[2]} to ${range[3]}` };
   }
-  // "Cedar rapids as the first scenario": the lists holding that option, in
-  // page order, and the one the ordinal says.
+  // "X as the first scenario": the lists holding X, in page order.
   const asNth = String(clause).match(AS_NTH);
   if (asNth) {
     debugLog(`[chain] "${clause}": as-nth "${asNth[1]}" #${asNth[2]}; lists holding it: ${all.filter((c) => (c.options || []).length && optionNamed(c, asNth[1])).map((c) => `${c.label}${c.hidden ? " (hidden)" : ""}${c.disabled ? " (disabled)" : ""}`).join(" / ") || "none"}`);
@@ -12578,8 +9544,7 @@ function setToPlan(routeGlobal, clause, all) {
     const one = soleNamed(all, inList[1], listWords(inList[2]));
     if (one) return one;
   }
-  // "Show only datasets in california": the one switch named whole inside
-  // the phrase. Only switches - a link named California is somewhere to go.
+  // "Show only X": the one switch named whole; a link named X is not a switch.
   const only = String(clause).match(FILTER_TO);
   if (only) {
     const said = ` ${NAME_BASE(only[1])} `;
@@ -12609,16 +9574,14 @@ function setToPlan(routeGlobal, clause, all) {
     const found = lists.map((c) => ({ c, o: optionNamed(c, m[2]) })).filter((x) => x.o);
     if (found.length === 1) return { control: found[0].c, option: found[0].o, label: `${found[0].c.label}: ${found[0].o.text || found[0].o.value}` };
     if (found.length > 1) return null;
-    // A list drawn only when opened: a Material or Select2 combobox has no
-    // options until it is pressed. One such list named by the step is
-    // opened, and the value is looked for among what appears.
+    // A list drawn only when opened (Material, Select2): opened, and the value
+    // looked for among what appears.
     const words = listWords(m[1]);
     const combos = all.filter((c) => !c.disabled && !(c.options || []).length
       && /^(?:combobox|listbox)$/i.test(String(c.kind || "")) && words.length
       && words.every((w) => wordMatchesText(w, String(c.label || "").toLowerCase())));
     if (combos.length === 1) return { control: combos[0], openThenPick: m[2], label: `${combos[0].label}: ${m[2]}` };
-    // "Filter to arizona": a switch named exactly the value is ticked
-    // rather than the value typed into a box that only narrows the list.
+    // "Filter to arizona": tick the switch named Arizona.
     const tick = soleNamed(all.filter((c) => /^(?:checkbox|radio|switch)$/.test(String(c.type || c.kind || "").toLowerCase())), m[2], words);
     if (tick) return tick;
     // A box to type into: "set the start year to 1990".
@@ -12628,19 +9591,15 @@ function setToPlan(routeGlobal, clause, all) {
       return { control: boxes[0], fill: m[2].trim(), label: `${boxes[0].label}: ${m[2].trim()}` };
     }
   }
-  // "Choose reflectivity": a value with no list named, in exactly one list
-  // on screen. The model path has always done this; the page's own path
-  // did not, so a plain choice waited on the model.
+  // A value with no list named, in exactly one list on screen.
   const bare = String(clause).replace(CLAUSE_LEAD, "").replace(/^\s*(?:the|a|an)\s+/i, "").trim();
-  // Unless a button or tab on the page is called exactly that: "click 4 of
-  // 5" is the slideshow's fourth dot, and read as an option it chose a
-  // national monument from the forest list.
+  // Unless a button or tab is called exactly that ("4 of 5").
   const flatB = (t) => String(t || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
   const pressNamed = bare && all.some((c) => !c.disabled && !(c.options || []).length && flatB(c.label) === flatB(bare));
   if (bare && bare.length >= 2 && !pressNamed && !/\s(?:to|as|for|in|on)\s/i.test(bare)) {
     const holders = all.filter((c) => !c.disabled && !c.hidden && (c.options || []).length && optionNamed(c, bare));
-    // "The arkansas water division": the option named by part of it ("2 -
-    // Arkansas") in the list named by the rest (Water Division). One only.
+    // The option named by part of the phrase in the list named by the rest
+    // ("the arkansas water division").
     const bw = listWords(bare);
     const byParts = [];
     for (const c of all) {
@@ -12654,23 +9613,16 @@ function setToPlan(routeGlobal, clause, all) {
         if (rest.length && rest.every((w) => lw.some((l) => wordMatchesText(w, l) || wordMatchesText(l, w)))) byParts.push({ c, o });
       }
     }
-    // The list named by the rest before a list holding the whole phrase:
-    // "choose Sacramento county" is the County list's SACRAMENTO, while
-    // CDEC's Operator list also holds a "Sacramento County" - the county's
-    // own agency, which nobody asking for a county meant.
+    // The list named by the rest beats a list holding the whole phrase.
     if (byParts.length === 1) return { control: byParts[0].c, option: byParts[0].o, label: `${byParts[0].c.label}: ${byParts[0].o.text || byParts[0].o.value}` };
     if (holders.length === 1) { const o = optionNamed(holders[0], bare); return { control: holders[0], option: o, label: `${holders[0].label}: ${o.text || o.value}` }; }
   }
   return null;
 }
 
-/* "Pick the first time listed" where the times are a run of plain divs.
- *
- * The list a step produced is the list the next step picks from: the
- * controls that appeared since the step before, grouped by the shape of
- * their label ("00:01:25 UTC" and "00:06:27 UTC" are one shape). The group
- * the ordinal's noun fits - a time looks like a time - or the only group;
- * then its first or last member.
+/* "Pick the first time listed" where the times are plain divs: the controls
+ * the last step added, grouped by label shape; the group the noun fits, or
+ * the only group; then its first or last.
  */
 const shapeOfLabel = (l) => String(l || "").replace(/[A-Z]/g, "A").replace(/[a-z]/g, "a").replace(/\d/g, "9").replace(/a+/g, "a").replace(/A+/g, "A").replace(/9+/g, "9").slice(0, 40);
 const ORDINAL_WORD = { first: 0, "1st": 0, top: 0, second: 1, "2nd": 1, third: 2, "3rd": 2, fourth: 3, "4th": 3, fifth: 4, "5th": 4 };
@@ -12687,8 +9639,7 @@ async function pickNthOfList(routeGlobal, clause, before) {
   if (!m) return null;
   const inv = await invokeOnActiveTab("inventory", [{}]).catch(() => null);
   const everything = (inv && inv.ok && inv.result && inv.result.controls) || [];
-  // "First name" is a name. A control wearing the ordinal and the noun
-  // together is what was asked for, not the first of a run of others.
+  // "First name" is a name, not an ordinal.
   const flatP = (t) => String(t || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
   const phrase = flatP(`${m[1]} ${m[2]}`);
   if (everything.some((c) => flatP(c.label).includes(phrase))) return null;
@@ -12711,9 +9662,7 @@ async function pickNthOfList(routeGlobal, clause, before) {
   }
   if (!groups.length) return null;
   const g = groups[0];
-  // The noun has to fit the run. "The first station" over a run of radar
-  // sites is fine; "the first name" over them is not, when Name is a
-  // control of its own elsewhere on the page.
+  // The noun must fit the run.
   const noun = flatP(m[2]).split(" ").filter((w) => w.length > 2);
   const inRun = noun.some((w) => g.some((c) => wordMatchesText(w, String(c.label).toLowerCase())));
   const elsewhere = noun.some((w) => everything.some((c) => !g.includes(c) && wordMatchesText(w, String(c.label).toLowerCase())));
@@ -12728,11 +9677,7 @@ async function pickNthOfList(routeGlobal, clause, before) {
   return { control: pick, ran };
 }
 
-/* A list the step names that is still filling in. After "set the resolution
- * to auto" the scan levels arrive from the server a moment later, and the
- * next step found the list disabled and did something else. A list named by
- * the step and not yet usable is given a few seconds.
- */
+// A named list still filling from the server is given a few seconds.
 async function awaitNamedListReady(clause, { waitMs = 8000 } = {}) {
   const words = listWords(String(clause).replace(CLAUSE_LEAD, ""));
   if (!words.length) return;
@@ -12752,14 +9697,8 @@ async function awaitNamedListReady(clause, { waitMs = 8000 } = {}) {
   }
 }
 
-/* The one option, in one list, every word of which the step says.
- *
- * "Turn on the flood maps, then switch to the 500 year flood": the second
- * step names no control, only a value in the Flood Risk list (written
- * 500yr). A one-step request had a path for that; a step in a chain had
- * none, went to the model, and the model pressed Flood Maps again - which
- * turned it off. Only where nothing on the page is named, only visible
- * lists, and only where exactly one option qualifies.
+/* The one option in one visible list that the step names word for word,
+ * where nothing on the page is named.
  */
 function optionSpokenIn(clause, all) {
   const fold = (w) => (w.length > 3 ? w.replace(/s$/, "") : w);
@@ -12772,18 +9711,14 @@ function optionSpokenIn(clause, all) {
       const words = meaningfulWords(o.text || o.value).map(fold);
       if (!words.length || words.join("").length < 3 || words.every((w) => CONTROL_VERB.test(w))) continue;
       if (!words.every((w) => said.has(w))) continue;
-      // The list's own name said as well counts for it: "Sacramento county"
-      // is the County list's SACRAMENTO, not the Operator list's
-      // "Sacramento County" - each accounts for both words, and a person
-      // naming a list by its name is choosing from that one.
+      // Saying the list's name as well counts for it.
       const named = meaningfulWords(String(c.label || "")).map(fold)
         .filter((w) => w.length > 2 && said.has(w) && !words.includes(w)).length;
       hits.push({ c, o, n: words.length + named, named });
     }
   }
   if (!hits.length) return null;
-  // The fullest name said wins where one sits inside another: "500 year"
-  // over a bare "year"; two equally full are a choice, and left alone.
+  // The fullest name wins where one sits inside another; equals are left alone.
   const most = Math.max(...hits.map((h) => h.n));
   let top = hits.filter((h) => h.n === most);
   if (top.length > 1 && top.filter((h) => h.named).length === 1) top = top.filter((h) => h.named);
@@ -12792,10 +9727,8 @@ function optionSpokenIn(clause, all) {
   return { control: c, option: o, label: `${c.label}: ${o.text || o.value}` };
 }
 
-/* A date said whole, against a run of Year / Month / Day lists. "Set the
- * start to January 1 2024" set Start: Year to 2024 and nothing else - the
- * month and day were words no single option wore. The run the clause names
- * ("start", "end") where there are several; each list the date has a part for.
+/* A whole date against a run of Year/Month/Day lists: the run the clause
+ * names, each list the date has a part for.
  */
 const MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
 function dateSaidIn(clause) {
@@ -12836,8 +9769,7 @@ function dateGroupPlan(clause, all) {
     date.month && g.month && pick(g.month, (t, v) => t === MONTHS[date.month - 1] || t === MONTHS[date.month - 1].slice(0, 3) || t === String(date.month) || v === String(date.month)),
     date.day && g.day && pick(g.day, (t) => t === String(date.day) || t === String(date.day).padStart(2, "0")),
   ];
-  // Every part asked for has to be on offer: a year the list lacks must not
-  // quietly become "month and day set", reported as the date.
+  // Every part asked for must be on offer.
   const found = parts.filter(Boolean);
   const asked = [g.year, date.month && g.month, date.day && g.day].filter(Boolean).length;
   return found.length >= 2 && found.length === asked ? found : null;
@@ -12880,18 +9812,12 @@ async function runSetToPlan(routeGlobal, setTo) {
         return couldCheck(ran) ? { changed: didItMove(ran) } : { changed: undefined, unconfirmed: true };
 }
 
-/* One step of a request, settled by the page where the page can settle it.
- *
- * In order: a search, the thing a search turned up, the first/last of a run
- * the page shows, a list or box named with its value, a control named
- * outright; then the button that step made usable, pressed as its
- * confirmation. Both chain loops - the page-only sequence and the model's
- * per-step loop - run through here, so a rule learnt from one site is a
- * rule for every path. Returns null where nothing on the page settles it,
- * and the caller decides what to ask the model.
+/* One step settled by the page where it can be: a search, its result, the
+ * first/last of a run, a list or box with its value, a named control; then
+ * the button that step made usable. Both chain loops use this. Null where the
+ * page cannot settle it.
  */
-// A panel or toggle the step names that is already the way the step asks:
-// said, and left alone, because pressing it would reverse it.
+// A panel or toggle already as the step asks is left alone.
 async function alreadyAsAsked(clause, label) {
   const wantShown = /\b(?:show|open|expand|reveal|display|unhide)\b/i.test(clause) && !/\b(?:hide|close|collapse|shut|dismiss)\b/i.test(clause);
   const wantHidden = /\b(?:hide|close|collapse|shut|dismiss)\b/i.test(clause);
@@ -12903,19 +9829,14 @@ async function alreadyAsAsked(clause, label) {
   return wantShown ? "already open, so left as it was" : "already hidden, so left as it was";
 }
 
-/* "Select Hoover Dam on the map", "search for hoover dam and select it in
- * the map". A thing on the map, chosen: its marker where the marker can be
- * pressed, its row where the page selects from a list beside the map, or
- * the map moved to it (selectOnMap in the page bundle). Only choosing verbs:
- * "show the bridges on the map" turns on a layer, and "find Denver on the
- * map" is the place box's. "It", or "the dam" after a search, is what was
- * searched for - tried after the words themselves, so "open the legend on
- * the map" is still the legend wherever there is one.
+/* "Select X on the map": its marker, its row beside the map, or the map moved
+ * to it (selectOnMap). Only choosing verbs. "It" after a search is what was
+ * searched for, tried after the words themselves.
  */
 const ON_MAP_CLAUSE = /^\s*(?:please\s+)?(?:then\s+)?(?:select|click(?:\s+on)?|open(?:\s+up)?|choose|pick|press|tap|highlight)\s+(.{1,60}?)\s+(?:on|in)\s+(?:the|this)\s+map\s*$/i;
 const REFERS_BACK = /^(?:it|that|this|that one|this one|the (?:one|same one|result|first result|top result|dam|site|station|gauge|gage|sensor|well|point|marker|pin|location|place|reservoir|lake|river|stream|feature|facility|building))$/i;
-// alone: a request of one clause, where a point that cannot be pressed is
-// better answered by the map-point card further on, with its coordinates.
+// alone: a one-clause request, where an unpressable point gets the map-point
+// card instead.
 async function selectOnMapStep(clause, lastSearch, { alone = false } = {}) {
   const m = String(clause || "").match(ON_MAP_CLAUSE);
   if (!m) return null;
@@ -12935,10 +9856,8 @@ async function selectOnMapStep(clause, lastSearch, { alone = false } = {}) {
 }
 
 async function resolveStep(routeGlobal, clause, { lastSearch = null, exact = true, lateLooks = 0, narrow = false } = {}) {
-  // Narrow: only what nothing else on the single-instruction path does - the
-  // first of a run, a list or box named with its value. The rest of that
-  // path keeps its own judgement (an accordion title is not the checkbox
-  // inside it; a link to "#" is not a press), and no extra reads.
+  // narrow: only what the single-instruction path lacks (the first of a run, a
+  // list or box with its value), and no extra reads.
   const before = narrow ? null : await invokeOnActiveTab("inventory", [{ includeHidden: true }]).catch(() => null);
   const searched = narrow ? null : await searchClause(routeGlobal, clause).catch(() => null);
   if (searched) return { kind: "search", searched };
@@ -12974,9 +9893,7 @@ async function resolveStep(routeGlobal, clause, { lastSearch = null, exact = tru
   }
   const named = !!sure;
   debugLog(`[chain] "${clause}": certain plan ${sure ? "= " + sure.label : "none"}`);
-  // A panel or toggle already the way the step asks is left alone: pressing
-  // it reverses it. "Open settings" on a page with Settings already open
-  // shut it, and the next step could not find what was inside.
+  // Already as asked: left alone.
   if (sure && !narrow) {
     const already = await alreadyAsAsked(clause, sure.label);
     if (already) return done("already", sure.label || clause, false, already, false, null);
@@ -12990,19 +9907,13 @@ async function resolveStep(routeGlobal, clause, { lastSearch = null, exact = tru
     const acted = await actOnExactlyNamedClause(routeGlobal, clause).catch(() => null);
     if (acted) return done("exact", acted.label || clause, acted.verified.changed !== false, "named on the page exactly", acted.unconfirmed, await confirmAfter());
   }
-  // Named, and pressing it changed nothing: most often it was already as
-  // asked - RadarViz's Settings already open. Handed on, a model pressed it
-  // again and shut the panel the next step needed. The page has settled it.
-  // A range that found no pair to fill has not settled anything: the model
-  // is asked, as for a step the page could not place.
+  // Named and nothing changed: usually already as asked, so settled. A range
+  // with no pair to fill is not settled.
   if (named && !narrow && !sure.soft) return done("named", sure.label || clause, false, "named on the page; it was already as asked or did not respond", true, null);
-  // The control a step names may be arriving - a tab the page draws once
-  // the layer before it has loaded. Only where nothing was named at all: a
-  // plan that ran and came back empty has already pressed, and pressing
-  // again undoes it.
+  // A named control may still be arriving; looked for again only where nothing
+  // was pressed.
   if (!named && lateLooks > 0) {
-    // A list a server fills - RadarViz's scan times - can take ten seconds
-    // after the step before it; the first of it is worth waiting for.
+    // A server-filled list can take ten seconds; an ordinal waits longer for it.
     const ordinal = NTH_LISTED.test(String(clause));
     for (let look = 0; look < (ordinal ? Math.max(lateLooks, 8) : lateLooks) && !sure; look++) {
       await new Promise((r) => setTimeout(r, 1500));
@@ -13021,11 +9932,8 @@ async function resolveStep(routeGlobal, clause, { lastSearch = null, exact = tru
   return null;
 }
 
-/* "Zoom to the San Francisco Bay" on a map with a place box and no control
- * or list option of that name is a search for the place. The Sea Level
- * Rise Viewer's region list holds states, not bays; a 4B pressed Zoom to
- * Region and stopped there. A place the page names - a region in its list,
- * a link called it - is still the page's own.
+/* "Zoom to X" with no control or option named X is a place search, unless
+ * the page names X itself.
  */
 const GOTO_PLACE = /^\s*(?:please\s+)?(?:zoom|fly|pan|go|navigate|move|jump|take\s+me)\s+(?:in\s+)?to\s+(?:the\s+)?(.{2,60}?)\s*$/i;
 function placeSearchFor(clause, all) {
@@ -13055,10 +9963,8 @@ async function certainClausePlan(routeGlobal, clause) {
       };
     }
   }
-  // A bare "search" or "submit" presses the page's own form, not the site's
-  // search: "choose Sacramento county, active stations only, and search"
-  // pressed CDEC's header Search, with nothing in its box, beside "Search
-  // For CDEC Stations".
+  // A bare "search" or "submit" presses the page's own form, not the site
+  // search.
   const bare = String(clause || "").match(/^\s*(?:and\s+|then\s+)?(?:(?:click|press|hit|tap)\s+)?(?:the\s+)?(search|submit)(?:\s+button)?\s*$/i);
   if (bare) {
     const binv = await readInventory();
@@ -13111,9 +10017,7 @@ async function certainClausePlan(routeGlobal, clause) {
       },
     };
   }
-  // One, and only one. Two controls wearing the name is the ambiguity that
-  // sent "Interactive Map" to a radio while the link went unpressed. Several
-  // rows of the same one, with the clause saying which, is not.
+  // One and only one, unless the clause says which row.
   const zipped = zipBoxFor(clause, all);
   if (zipped) {
     return {
@@ -13136,8 +10040,7 @@ async function certainClausePlan(routeGlobal, clause) {
       },
     };
   }
-  // "zoom in twice" is Zoom in, twice. The count made the clause a name
-  // nothing wore, so it went to the model, which zoomed once.
+  // "zoom in twice" is Zoom in, twice.
   const times = timesAsked(clause);
   const core = times > 1 ? String(clause).replace(REPEAT_TAIL, "").trim() : clause;
   const { named, n } = namedByClause(all, core);
@@ -13166,12 +10069,8 @@ async function certainClausePlan(routeGlobal, clause) {
   };
 }
 
-/* Every value a step gives, each in its own list. "Choose PM10, the year
- * 2022 and the state of Colorado" set PM10 and dropped the rest without a
- * word: the year list fills only once a pollutant is chosen, and the state
- * list once a year is. Each further value is looked for as the lists fill,
- * while words of the step are still unused and a list is still filling -
- * so a step with one value pays nothing for this.
+/* Every value a step gives, each in its own list, as dependent lists fill.
+ * A one-value step pays nothing for this.
  */
 async function runSpokenOptions(routeGlobal, clause, spoken) {
   const first = await runSetToPlan(routeGlobal, spoken);
@@ -13219,14 +10118,8 @@ function timesAsked(clause) {
   return Math.min(Math.max(n || 1, 1), 5);
 }
 
-/* What to search for, and where.
- *
- * Everything after the verb was the query, so "search the map for
- * Sacramento" typed "the map for Sacramento" into the box and "search the
- * site for snow drought" typed "the site for snow drought". People name the
- * place they are searching as often as the thing: "search the site for X",
- * "look up X in the neighborhood drought search". The place is not part of
- * the query - it says which box.
+/* What to search for, and where: "search the site for X" types X; the place
+ * names the box.
  */
 function searchParts(clause) {
   const asked = String(clause || "").match(SEARCH_CLAUSE);
@@ -13234,8 +10127,7 @@ function searchParts(clause) {
   let query = asked[1].trim();
   let where = null;
   const named = query.match(/^(?:the|this|our|that)\s+([a-z][a-z\s-]{0,40}?)\s+for\s+(.+)$/i);
-  // A site named by its address is where, not what: "search epa.gov for
-  // ozone" typed "epa.gov for ozone" into the box.
+  // A site address is where, not what ("search epa.gov for ozone").
   const site = query.match(/^((?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,})\s+for\s+(.+)$/i);
   if (named) { where = named[1]; query = named[2]; }
   else if (site) query = site[2];
@@ -13253,13 +10145,9 @@ async function searchClause(routeGlobal, clause) {
   const sinv = await readInventory();
   const all = (sinv.ok && sinv.result && sinv.result.controls) || [];
   let { query: words, where } = parts;
-  // Where it is to be found is not what is searched for: "find Denver on
-  // the map" typed "Denver on the map" into the place box.
+  // "on the map" is where, not what.
   words = String(words).replace(/\s+(?:on|in)\s+(?:the|this)\s+(?:map|page|site)\s*$/i, "").trim() || words;
-  // The box named without "the": "search radar sites for new orleans" is the
-  // Search Radar Sites box and the words new orleans - and all of it was
-  // typed in. Where everything before "for" is in a text box's name, it
-  // names the box.
+  // "search radar sites for X": the words before "for" name the box.
   if (!where) {
     const m = words.match(/^([a-z][a-z\s-]{1,40}?)\s+for\s+(.+)$/i);
     const nameWords = m ? meaningfulWords(m[1]).filter((w) => !/^(?:search|site|page|website|box|field|bar)$/.test(w)) : [];
@@ -13268,17 +10156,12 @@ async function searchClause(routeGlobal, clause) {
       where = m[1]; words = m[2].trim();
     }
   }
-  // A form, not a search. "find daily stations in the American River basin
-  // sorted by station name" names three of CDEC's own criteria - the Daily
-  // radio, the River Basin list, the sort - and was typed whole into the
-  // header's site search. Where the request names two or more of the page's
-  // choosers, it is filling in the form, and that is not this path's.
+  // A request naming two or more of the page's choosers is filling a form, not
+  // a search.
   const choosers = all.filter((c) => !c.hidden && /^(?:select|checkbox|radio)$/.test(String(c.type || c.kind || "").toLowerCase())
     && meaningfulWords(c.label).length && meaningfulWords(c.label).every((w) => w.length > 2 && wordMatchesText(w, String(clause).toLowerCase()) === "exact"));
   if (new Set(choosers.map((c) => String(c.label).toLowerCase())).size >= 2) return null;
-  // The field the request starts with. "find station FOL" on a page with a
-  // Station ID/Name box and a site search in the header went to the site
-  // search; the first word names the field and the rest is what goes in it.
+  // The first word may name the field ("find station FOL").
   if (!where) {
     const qw = String(words).trim().split(/\s+/);
     const field = qw.length >= 2 && qw.length <= 4 && all.find((c) => !c.hidden && TEXT_INPUT_KINDS.has(String(c.type || c.kind || "").toLowerCase())
@@ -13286,20 +10169,16 @@ async function searchClause(routeGlobal, clause) {
       && wordMatchesText(qw[0].toLowerCase(), String(c.label || "").toLowerCase()) === "exact");
     if (field) { where = field.label; words = qw.slice(1).join(" "); }
   }
-  // What it is about, not what it is: "search for awards about wildfire" on
-  // a site of awards searched "awards about wildfire".
+  // What it is about, not what it is ("awards about wildfire" -> wildfire).
   words = String(words).replace(/^(?:\S+\s+){1,2}?(?:about|regarding|concerning|mentioning|related\s+to)\s+(\S.*)$/i, "$1").trim() || words;
   const box = findSearchBox(all, where);
   if (!box) return null;
-  // A box for places takes the place. "Look up the air quality in Seattle"
-  // typed the whole phrase into AirNow's "ZIP Code, City, or State".
+  // A box for places takes just the place.
   if (/\b(?:location|city|zip|address|place|town|postal|where)\b/i.test(`${box.label || ""} ${box.placeholder || ""}`)) {
     const place = String(words).match(/^(?:the\s+)?[a-z][a-z ]{1,40}?\s+(?:in|for|near|around|at)\s+(.+)$/i);
     if (place && place[1].trim()) words = place[1].trim();
   }
-  // "Search for station 46042" in a box called Station ID Search: the box's
-  // own word is not part of the identifier. Only where what is left is one
-  // or two words with a figure in them.
+  // The box's own word is not part of an identifier ("station 46042").
   {
     const own = meaningfulWords(String(box.label || ""));
     const qw = String(words).trim().split(/\s+/);
@@ -13316,8 +10195,7 @@ async function searchClause(routeGlobal, clause) {
   const sent = await runVerified(routeGlobal,
     { name: "pageSubmit", args: { selector: box.selector } });
   if (!sent || sent.ok === false) return null;
-  // A search usually goes to a results page; "then open the first result"
-  // has to be read from that page, not from the one the search started on.
+  // A search usually lands on a results page; wait for it.
   await waitForNavigation(fromUrl, 4000);
   return { ok: true, verified: { changed: true }, words, box, label: box.label,
     before: all.map((c) => String(c.label || "").toLowerCase().trim()) };
@@ -13325,14 +10203,10 @@ async function searchClause(routeGlobal, clause) {
 
 async function actOnExactlyNamedClause(routeGlobal, clause) {
   const inv = await readInventory();
-  // Hidden is not out of reach. On a monitoring-location page the Continuous
-  // data checkbox sits inside a collapsed section, and the single-instruction
-  // path reaches it and sets it without trouble; excluding it here is why the
-  // same words worked alone and failed as the second half of a sentence.
+  // Hidden is not out of reach: a control in a collapsed section is revealed.
   const { named, n } = namedByClause(((inv.ok && inv.result && inv.result.controls) || []), clause);
   if (named.length !== 1) return null;
-  // "The second location" on a page with one is a request for something
-  // that is not there, and is left for a path that can say so.
+  // "The second location" on a page with one is left for a path that can say so.
   const only = n === null ? named[0] : nthOf(named[0], n);
   if (!only) return null;
   const isSwitch = /^(checkbox|radio)$/.test(String(only.type || "").toLowerCase());
@@ -13341,26 +10215,15 @@ async function actOnExactlyNamedClause(routeGlobal, clause) {
     return null;
   }
   if (!isSwitch) {
-    // Presses too. This returned null for anything that was not a switch, so
-    // a clause naming a link word for word fell through to a path that does
-    // not press: "select data and select gis data and select shp" pressed
-    // nothing at all, while each of its three thirds worked on its own. A
-    // sequence that can do less than its own clauses is the sequence being
-    // wrong, not the clause.
-    //
-    // The nuance the old comment guarded - a door pressed and the job called
-    // done - is handled above, where opensPanel controls are already dropped,
-    // and below, where a press that turns out to have opened something is
-    // handed back rather than claimed.
+    // Presses too, not only switches; a door is dropped above, and a press that
+    // only opened something is handed back below.
     if (TEXT_INPUT_KINDS.has(String(only.type || "").toLowerCase())) return null;
     await revealFirst(only);
     const press = await runVerified(routeGlobal,
       { name: "pageClick", args: { selector: only.selector } });
     if (press.ok === false) return null;
-    // A press that only opened a panel is not the thing a request named
-    // inside it - unless opening is what was asked. "Open settings" opened
-    // RadarViz's Settings and was reported failed, and a model then pressed
-    // it again and shut it.
+    // A press that only opened a panel is not the thing named inside it, unless
+    // opening was asked for.
     if (press.result && press.result.opened === true) {
       if (/^\s*(?:please\s+)?(?:open|show|expand|reveal|display|unhide)\b/i.test(clause)) {
         return { ok: true, verified: { changed: true }, label: only.label };
@@ -13368,10 +10231,8 @@ async function actOnExactlyNamedClause(routeGlobal, clause) {
       return null;
     }
     const moved = didItMove(press);
-    // Pressed either way. Whether the page visibly moved decides how it is
-    // reported, not whether it counts: plenty of these pages answer a click
-    // in a way no signature here can see, and calling that a failure was the
-    // other half of the same mistake.
+    // Pressed either way; whether the page visibly moved only decides how it is
+    // reported.
     return { ok: true, verified: { changed: moved }, label: only.label, unconfirmed: !moved };
   }
   await revealFirst(only);
@@ -13380,17 +10241,8 @@ async function actOnExactlyNamedClause(routeGlobal, clause) {
   const ran = await runVerified(routeGlobal,
     { name: "pageCheck", args: { selector: only.selector, on: !wantsOff } });
   if (ran.ok === false) return null;
-  // Read the control back rather than asking whether the page moved. A
-  // hidden checkbox changes no signature this can see, so the box was being
-  // ticked and the step reported as unverifiable - the state itself is the
-  // evidence, and it is the thing that was asked about.
-  //
-  // Read fresh, then ask the control itself, then trust the page. Live, "zoom
-  // in on the location map and switch it to imagery" switched the map to
-  // imagery in front of the person who asked - and the card said "failed",
-  // because Leaflet folds its layer list away again after a choice and the
-  // read-back could not find the radio it had just pressed. A step that
-  // visibly did the thing must not be reported as failing it.
+  // Read the control's state back: fresh, then the control itself, then the
+  // page. A step that visibly did the thing is not reported as failed.
   forgetInventory();
   const again = await readInventory();
   const now = ((again.ok && again.result && again.result.controls) || [])
@@ -13421,8 +10273,7 @@ async function benchmarkPlanners({ onlyTargets = null } = {}) {
   const controls = controlsForModel(inv.result);
   const flat = (t) => String(t || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
 
-  // Only what is here. Scoring a planner on a control the page does not have
-  // measures nothing about either of them.
+  // Only cases whose target is on this page.
   const present = PARAPHRASE_CASES
     .filter((c) => !onlyTargets || onlyTargets.includes(c.target))
     .map((c) => ({ ...c, on: controls.find((k) => flat(k.label).includes(flat(c.target))) }))
@@ -13441,13 +10292,8 @@ async function benchmarkPlanners({ onlyTargets = null } = {}) {
   for (const c of present) {
     const want = flat(c.on.label);
     for (const ask of c.asks) {
-      // The scorer, planning only - and measured the way it actually
-      // decides. Asking confidentPick alone put it at 0 out of 10 here,
-      // which would have flattered the model: the path that answers these
-      // instructions live is planGenericTool, the one behind "one-list",
-      // and a benchmark that scores the baseline on a route it does not use
-      // is not evidence of anything. Its tie candidates count too, since a
-      // tie is acted on rather than abandoned further down.
+      // The scorer, planning only, through planGenericTool as it decides live;
+      // its tie candidates count, since a tie is acted on.
       const t0 = Date.now();
       let scorerLabel = null;
       try {
@@ -13462,9 +10308,7 @@ async function benchmarkPlanners({ onlyTargets = null } = {}) {
       } catch (e) { scorerLabel = null; }
       const scorerMs = Date.now() - t0;
 
-      // The model, planning only. Its answer is a number into the same list
-      // the agent loop would have given it, so this is the decision it would
-      // have made, without the action.
+      // The model, planning only: the decision it would make, without acting.
       let modelLabel = null;
       let modelMs = 0;
       let modelSaidNothing = true;
@@ -13483,10 +10327,7 @@ async function benchmarkPlanners({ onlyTargets = null } = {}) {
         } catch (e) { modelMs = Date.now() - t1; }
       }
 
-      // Counted apart from a wrong choice, deliberately. "Chose the wrong
-      // control" and "would not choose at all" are different failures and
-      // call for different answers - one is a better prompt, the other a
-      // bigger model - and averaging them together hides which you have.
+      // "Chose wrong" and "would not choose" are counted apart.
       rows.push({
         ask, target: c.on.label,
         scorer: scorerLabel, scorerRight: !!scorerLabel && flat(scorerLabel).includes(want),
@@ -13502,12 +10343,8 @@ async function benchmarkPlanners({ onlyTargets = null } = {}) {
   const modelRows = rows.filter((r) => r.modelSaidNothing !== null);
   return {
     ok: true,
-    // Said plainly, because the number means nothing without it. These asks
-    // deliberately avoid the words printed on the control, so the scorer is
-    // being measured on the one thing it structurally cannot do. That is the
-    // question - whether the model reaches what the scorer cannot - and not
-    // a claim about instructions phrased after the labels, where the scorer
-    // is both accurate and thousands of times quicker.
+    // These asks avoid the control's words, so this measures whether the model
+    // reaches what the scorer structurally cannot.
     measuring: "reworded asks that avoid the words on the control",
     page: tab.url, route: route.global, controls: controls.length, cases: present.length, asked,
     model: modelName(status && status.model), modelReady,
@@ -13537,40 +10374,26 @@ async function buildCapabilities() {
   if (!tab || !tab.url) throw new Error("no active tab");
   const route = routeFor(tab.url);
 
-  // A tool with a run() of its own is normally a data lookup, listed further
-  // down as a kind of question. pageCompute is neither: it orchestrates page
-  // reads to do arithmetic, so filtering on run() alone dropped it from the
-  // one card whose whole job is to say what you can do here.
+  // pageCompute stays on the list though it has a run().
   const dataNames = new Set(DATA_TOOLS.map((d) => d.name));
   const manifestTools = (TOOL_DEFS[route.global] || []).filter((d) => !d.run || !dataNames.has(d.name));
-  // Swallowing this error reported "0 controls" - a confident count, from a
-  // look that never happened. The commonest reason is that the site has not
-  // been enabled yet, and the panel hides the Enable button precisely when
-  // the answer looks successful, so the one action that would fix it becomes
-  // unreachable. A count of zero and an inability to count are different
-  // facts and are now reported as different facts.
+  // A failed inventory is reported as a failure, not "0 controls".
   const inv = await invokeOnActiveTab("inventory", [])
     .catch((err) => ({ ok: false, error: String((err && err.message) || err) }));
 
-  // What agents can see of this page. Publishing happens on every page load
-  // and left no trace anywhere in the UI, so the only way to observe WebMCP
-  // working was to open a page written to demonstrate it - which says nothing
-  // about the site you are actually on.
+  // What agents can see of this page through WebMCP.
   const mcp = await invokeOnActiveTab("mcpTools", []).catch(() => ({ ok: false }));
   const mcpTools = (mcp.ok && mcp.result && mcp.result.tools) || [];
   const mcpMine = mcpTools.filter((t) => t.declaredBy === "extension");
   const mcpTheirs = mcpTools.filter((t) => t.declaredBy === "page");
-  // Deriving tools from the page needs no browser API; only registering them
-  // does. Reporting "unavailable" and stopping there described the missing
-  // API and hid the forty tools that exist regardless - which is the part
-  // that actually works on a site nobody wrote code for.
+  // Deriving tools needs no browser API, only publishing them does, so they
+  // are listed regardless.
   const mcpDerived = await invokeOnActiveTab("pageTools", [{}]).catch(() => ({ ok: false }));
   const mcpOffered = (mcpDerived.ok && mcpDerived.result && mcpDerived.result.tools) || [];
   const blocked = inv.ok ? null : (inv.error || "this page could not be read");
   const controls = inv.ok ? (inv.result.controls || []).filter((c) => c.label && c.confidence !== "low") : [];
 
-  // Descriptions are written for people already, so their first sentence is
-  // the most readable summary available.
+  // A description's first sentence as its summary.
   const firstSentence = (t) => String(t || "").split(/(?<=\.)\s/)[0];
   const friendly = friendlyToolName;
 
@@ -13678,9 +10501,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               ...(m2 ? [{ label: "model", value: pct(m2.right) }] : []),
               ...(m2 ? [{ label: "silent", value: pct(m2.silent) }] : []),
             ],
-            // Every ask, so a percentage can be checked rather than taken on
-            // trust - and so the disagreements can be read one by one, which
-            // is where anything worth knowing actually is.
+            // Every ask is listed, so the totals can be checked row by row.
             rows: (out.rows || []).map((r) => ({
               name: String(r.ask).slice(0, 44),
               value: `${r.scorerRight ? "S" : "-"}${r.modelSaidNothing === null ? "" : (r.modelRight ? "M" : (r.modelSaidNothing ? "\u2013" : "x"))}`,
@@ -13701,14 +10522,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
-  // The offscreen half of the speed test. The panel runs the same prompt in
-  // its own visible window and compares, which is the only way to tell a slow
-  // machine from a throttled hidden document - and every number this
-  // extension had was measured in the hidden one.
-  // Let go of the planner so something else can measure the GPU alone.
-  // Benchmarking in the panel while the offscreen document still held an 8B
-  // put ten gigabytes of weights on one card and measured the contention,
-  // not the machine.
+  // The offscreen half of the speed test (the panel runs the same prompt and
+  // compares). llmRelease: free the GPU so something else can measure alone.
   if (msg.type === "llmRelease") {
     (async () => {
       await releaseOffscreenModel();
@@ -13741,10 +10556,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return;
       }
       await releaseOffscreenModel();
-      // Started now, not on the next instruction. Eight billion parameters
-      // is a five gigabyte download, and beginning it silently the next time
-      // somebody asks a question is indistinguishable from an instruction
-      // that hung - which is most of why switching looked broken.
+      // A newly chosen model starts loading now, not silently on the next ask.
       if (msg.warm) warmModel().catch(() => {});
       sendResponse({ ok: true, model: await chrome.storage.local.get("llmModelId")
         .then((g) => g.llmModelId || null).catch(() => null) });
@@ -13752,21 +10564,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
-  // Same shape as llmPlan above, same TOOL_DEFS, same invokeOnActiveTab
-  // execution - only the "which tool" decision is different: a direct
-  // the offscreen document's local model.
-
-  // Debug: run a hand-written tool call through the exact path a model's
-  // output takes - findToolDef's name lookup, argOrder's named->positional
-  // remapping, invokeOnActiveTab, injection, the page bridge - with no model
-  // involved at all. Exists because "is the execution chain correct" and "is
-  // the model working/fast enough" were tangled together, while every WebLLM
-  // test cost minutes and failed for a different infrastructure reason each
-  // time. This answers the first question in about a second, for free.
+  // Debug: run a hand-written tool call through the exact path a model's output
+  // takes (name lookup, argument reordering, injection, the page bridge), with
+  // no model involved.
   if (msg.type === "runToolCall") {
     (async () => {
-      // Reached from a confirmation button as well as the debug field, so a
-      // destructive tool called this way has already been agreed to.
+      // Also reached from a confirmation button, so a destructive tool called this
+      // way has been agreed to.
       const finish = (res) => {
         debugLog("[runToolCall]", msg.toolCall, "->", res);
         sendResponse(res);
@@ -13776,30 +10580,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (!tab || !tab.url) throw new Error("no active tab");
         const route = routeFor(tab.url);
         const call = msg.toolCall || {};
-        // thenSubmit travelled with the call and was then ignored here, so
-        // choosing "search this site" typed the query and stopped. The one
-        // place a call arrives already agreed to is the one place that was
-        // dropping half of it.
+        // thenSubmit is honoured here too.
         const after = call.thenSubmit ? { name: "pageSubmit", args: { selector: call.args.selector } } : null;
         const result = await runVerified(route.global, { name: call.name, args: call.args });
         const follow = after && result.ok !== false
           ? await runVerified(route.global, after).catch((e) => ({ ok: false, error: String(e.message || e) }))
           : null;
 
-        // A raw postMessage payload is not an answer. Every other path
-        // renders a card; a chosen option rendered {"element":"input"}.
+        // Rendered as a card, not a raw payload.
         const changed = (result.verified && result.verified.changed)
           || (follow && follow.verified && follow.verified.changed);
         const what = friendlyToolName(call.name);
 
-        // An action that navigates can land somewhere worse than where it
-        // started. Submitting CDEC's search produced "Not Found" - the page
-        // someone was reading, replaced by a 404 they did not ask for. The
-        // least this can do is notice and offer the way back.
+        // An action that navigated to an error page (a 404) is noticed, with the way
+        // back offered.
         let landedBadly = null;
-        // Only when the page actually went somewhere. Reading the page again
-        // after every submit costs a round trip for nothing in the common
-        // case, and asks a document that may have just been torn down.
+        // Checked only when the page actually navigated.
         const navigated = follow && follow.verified && follow.verified.navigated;
         if (navigated) {
           const now = await invokeOnActiveTab("readPage", []).catch(() => ({ ok: false }));
@@ -13848,13 +10644,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
-  // Debug: return exactly what a model would be handed for the current page -
-  // which tools it can pick from, plus the context string (env-vocab, and on
-  // GENERIC routes the live inventory). Makes "did it even see this page's
-  // controls" checkable without waiting on inference.
-  // "What can I do here?" - nobody can use what they cannot find. There are
-  // dozens of verified tools per route plus whatever inventory() turns up,
-  // and until now the only way to learn any of them was to guess.
+  // Debug: what a model would be handed for this page (its tools and context).
+  // Also "what can I do here?".
   if (msg.type === "capabilities") {
     (async () => {
       try {
@@ -13899,27 +10690,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
-  // The actual intended default experience: instant where possible, honest
-  // about waiting where it isn't, never silently blocked. Tries the
-  // zero-download stub matcher first (planTool, USGS route only, same as
-  // it's always been) - if that hits, done, no model involved at all, no
-  // wait. Only reaches for WebLLM if the fast path didn't match, and even
-  // then checks it's actually finished loading first rather than kicking
-  // off a multi-minute wait a user didn't ask for.
-  // that stays an explicit, separate choice (needs a key), not a fallback.
+  // cancelAsk: stop a running ask.
   if (msg.type === "cancelAsk") {
-    // Without an id, whatever is still running - the latest first. The
-    // latest alone could already be done while an earlier one, its answer
-    // still awaited, ran on, and Stop then found "nothing running" and the
-    // widget sat on "Stopping…" for minutes.
+    // Without an id: whatever is still running, latest first.
     const a = msg.askId ? liveAsks.get(msg.askId)
       : (activeAsk && !activeAsk.done && !activeAsk.cancelled ? activeAsk
         : [...liveAsks.values()].reverse().find((x) => !x.done && !x.cancelled) || activeAsk);
     if (!a || a.done || a.cancelled) {
-      // Nothing alive under that id - the worker restarted under it, or it
-      // ended without answering - yet the panel still shows it running, and
-      // pressing Cancel left it on "Cancelling..." for good. Its entry is
-      // closed, so the panel stops waiting on it.
+      // Nothing alive under that id (a worker restart): its entry is closed so the
+      // panel stops waiting.
       if (msg.askId && !a) {
         readHistory().then((h) => {
           const e = h.find((x) => x.id === msg.askId);
@@ -13936,8 +10715,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
     a.cancelled = true;
     for (const wake of a.wakers.splice(0)) { try { wake(); } catch (e) { /* gone */ } }
-    // The model stops too, so the next request does not queue behind a
-    // decision nobody is waiting for.
+    // The model stops too, so the next request does not queue behind it.
     try { const p = chrome.runtime.sendMessage({ target: "panel", type: "panelInterrupt" }); if (p && p.catch) p.catch(() => {}); } catch (e) { /* no panel */ }
     const cancelled = {
       ok: false, cancelled: true, plannedBy: "cancelled", error: "cancelled",
@@ -13958,17 +10736,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.type === "smartAsk") {
     (async () => {
-      // A popup is torn down the instant it loses focus, and unlike the
-      // fast path (synchronous, always returns before that can happen) the
-      // WebLLM branch below can take long enough - an llmStatus round trip,
-      // maybe a real inference call - that the popup is gone before
-      // sendResponse ever fires, silently swallowing the result on the
-      // popup.js end. Logging every outcome here too means "did it actually
-      // answer" is always recoverable from this service worker's own
-      // console (chrome://extensions -> Inspect views: service worker),
-      // independent of whether any popup was still open to receive it.
-      // Recorded before the work starts, so a popup opened mid-ask sees it
-      // running rather than seeing nothing.
+      // The panel may close before a slow answer arrives, so every outcome is also
+      // logged to the service worker console. The ask is recorded as running before
+      // the work starts.
       lastDecisionBy = null;
       doorsOpenedThisAsk = new Set();
       const askId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -13979,16 +10749,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       liveAsks.set(askId, thisAsk);
       const [startTab] = await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => []);
       if (startTab && startTab.id) thisAsk.tabId = startTab.id;
-      // The page reader is told what is being asked, so it can leave out
-      // what cannot be the answer (setRequest in the reader).
-      // The whole sentence is what was asked and what the card shows; the
-      // paths below see only the action half, and the question is answered
-      // once that half has responded.
+      // The page reader is told what is being asked. The whole sentence is what
+      // the card shows; the paths below see the action half, and the question is
+      // answered once it has responded.
       const askedAs = String(msg.instruction || "");
       const thenAsk = /^\s*(?:model|baseline):/i.test(askedAs) ? null : actThenAsk(askedAs);
       if (thenAsk) msg = { ...msg, instruction: thenAsk.act };
-      // Said another way, put plainly: what the paths below and the page
-      // read. The card keeps the words as they were said.
+      // Restated plainly for the paths below; the card keeps the original words.
       if (!/^\s*(?:model|baseline):/i.test(askedAs)) {
         const said = String(msg.instruction || "");
         let labels = [];
@@ -14002,12 +10769,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       await invokeOnActiveTab("setRequest", [String(msg.instruction || "")]).catch(() => null);
       forgetPageTools();
 
-      // Every answer carries a card. "Enable snow depth" came back as the
-      // bare word "done" and nothing else - no title, no rows, no reason -
-      // which is the least useful thing this can say and indistinguishable
-      // from a success. Several paths answer without building a display, and
-      // rather than find each one, none of them are allowed to.
-      // Filled in once the tab is known; cardFor and the metrics read them.
+      // Every answer carries a card, whichever path produced it.
       let tab = null, route = null;
       const cardFor = (res) => {
         const inner = res.display || (res.result && res.result.display);
@@ -14031,50 +10793,29 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           source: (route && route.global) || "this page",
         };
       };
-      // Why an answer did not come from the model, where it did not. A card
-      // reading "answered by fast-path" and nothing else looks like the
-      // planner was never built, when what happened may be that the weights
-      // were still loading - which is worth waiting for, and worth saying.
+      // Why the model did not answer, where it did not (e.g. still loading).
       let modelSkipped = null;
-      // A site rule that fired and failed is worth mentioning once nothing
-      // else has worked either, because "nothing matched" and "a rule for
-      // this page broke" are different things to go and look at.
+      // A site rule that fired and failed, mentioned when nothing else worked.
       let ruleTried = null;
-      // What was planned, even where it could not run and something further
-      // down answered instead. The plan is the evidence of what the request
-      // was understood to mean, and it was being lost with the failure.
+      // What was planned, kept even when something else answered.
       let plannedTool = null;
-      // Whether the model was asked at all, as distinct from whether it
-      // answered. Without it a card cannot say which of the two planners
-      // produced it, and the comparison the scorer is kept for needs that
-      // on every answer, not only the ones the model won.
+      // Whether the model was asked at all.
       let modelTried = false;
-      // Which one. "Is this using the 8B?" could not be answered from a card
-      // where the model had been asked and its answer discarded: the source
-      // line named the route, and the note said "the local model" without
-      // saying which. The whole point of offering six is being able to tell
-      // them apart afterwards.
+      // Which model, and what it said.
       let modelUsed = null;
       let modelSaid = null;
-      // The model was asked and gave no answer at all - timed out, or replied
-      // with nothing usable - before it took a step. Not the same as refusing.
+      // Asked and never answered (timed out or unusable), as distinct from refusing.
       let modelNeverAnswered = false;
-      // Why the run stopped, in its own words. The loop works out something
-      // specific - that a name fits more than one control, that it kept
-      // choosing one that is not there - and a generic "did not find a way
-      // to do that" in its place throws away the only part worth reading.
+      // Why the run stopped, in its own words.
       let modelGaveUp = null;
-      // Every card, not only the ones the model planned. "A simple task took
-      // almost four minutes" is the report that matters most and the hardest
-      // to act on, because it does not say which of the paths spent it.
+      // Timing on every card.
       const askBegan = Date.now();
       let answeredAfter = false;
-      // The "and tell me" half runs after respond() returns; the ask is not
-      // over until it has (cancel must still find it, keep-alive must hold).
+      // The "and tell me" half runs after respond(); the ask stays open until it
+      // has (for cancel and keep-alive).
       let afterAnswer = null;
       const respond = (res) => {
-        // Cancelled: the "Cancelled" answer is the answer, and whatever the
-        // work underneath reports later is not shown over it.
+        // After a cancel, later results are not shown over "Cancelled".
         if (thisAsk.cancelled && !res.cancelled) return;
         if (res.cancelled) answeredAfter = true;
         if (thenAsk && !answeredAfter) {
@@ -14087,22 +10828,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
         if (plannedTool && !res.toolCall && !res.plannedCall) res.toolCall = plannedTool;
         const display = cardFor(res);
-        // When one decision costs this much, no amount of work in here is
-        // the answer and saying so is more use than another card that only
-        // reports the wait. Measured, with the figure quoted, because the
-        // suggestion is only worth making on hardware where it is true.
+        // A slow-decision hint, when one decision cost more than 12 s.
         if (display && lastTurnMs > 12000 && res.plannedBy === "model") {
           const hint = slowDecisionHint(lastTurnMs,
             modelStatusCache.value && modelStatusCache.value.gpu);
           display.note = display.note ? `${display.note} - ${hint}` : hint;
         }
-        // The shape of the wait, not just its length. A turn spent reading
-        // the prompt and a turn spent writing the answer look identical from
-        // outside and want different fixes.
-        // Where the decision came from. The panel is seventy-nine times
-        // quicker than the hidden document on the machine that measured it,
-        // and twice now the panel has been wired up and silently not used -
-        // with nothing to show for it but instructions still being slow.
+        // Prefill vs decode time, and which window decided.
         if (display && lastDecisionBy && (res.plannedBy === "model" || modelTried)) {
           display.stats = [...(display.stats || [])];
           display.stats.push({ label: "decided in", value: String(lastDecisionBy).slice(0, 70) });
@@ -14120,14 +10852,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           }
         }
         const took = Date.now() - askBegan;
-        /* The same facts as the card's stats, as numbers.
-         *
-         * Everything a run needs to be written up - which model answered,
-         * where it decided, how long it took, how many tokens at what rate -
-         * existed only as strings formatted for a card: "258 tok @ 53/s".
-         * Reading a result back out of its own presentation is how a table
-         * in a paper ends up with a number nobody can re-derive, so the
-         * measurements travel separately from the words describing them.
+        /* The card's facts as numbers (res.metrics), so results can be written up
+         * without parsing display strings.
          */
         res.metrics = {
           instruction: askedAs,
@@ -14151,11 +10877,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           url: (tab && tab.url) || null,
           steps: Array.isArray(res.steps) ? res.steps.length : null,
           changed: !!(res.verified && res.verified.changed),
-          // What was actually pressed, by name. "ok" alone says something
-          // happened; a row can only be scored against what it asked for if
-          // the run says what it touched. Without this a press on the wrong
-          // control that did change the page was indistinguishable from the
-          // right one.
+          // What was actually pressed, by name.
           acted: (() => {
             const names = [];
             for (const h of (Array.isArray(res.steps) ? res.steps : [])) {
@@ -14174,9 +10896,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
         const why = [
           modelSkipped && !/^(?:model|plan)$/.test(res.plannedBy) && res.plannedBy !== "baseline" ? modelSkipped : null,
-          // The model was there and got nowhere, so this is the baseline
-          // answering. Worth saying outright: the two are meant to be
-          // compared, and an unlabelled answer counts for neither.
+          // The model was asked and got nowhere, so the baseline answered: said so.
           !modelSkipped && modelTried && !/^(?:model|plan|choice|page-data)$/.test(res.plannedBy)
             ? `${modelUsed ? modelName(modelUsed) : "the local model"} planned nothing here,`
               + " so this is the keyword baseline"
@@ -14185,9 +10905,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           res.ok === false && ruleTried ? ruleTried : null,
         ].filter(Boolean).join(" - ");
         if (display && why) display.note = display.note ? `${display.note} - ${why}` : why;
-        // The route alone was the source on every card the model did not
-        // plan, so a run that asked a model and threw its answer away looked
-        // identical to one where no model existed.
+        // The source line names the model that was asked.
         if (display && modelTried && modelUsed && !/^(?:model|plan|choice|page-data)$/.test(res.plannedBy)) {
           display.source = `${display.source || route.global} - asked ${modelName(modelUsed)}`;
         }
@@ -14201,11 +10919,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         });
         thisAsk.done = true;
         sendResponse({ ...res, display });
-        // The running line is taken down by whoever put it up. It was left
-        // to be overwritten by the next progress message or by a redraw,
-        // so an instruction that finished its work on the page could leave
-        // "step 2 of 4" sitting there - the panel saying it was still going
-        // about something already done.
+        // The progress line is taken down by whoever put it up.
         tellPanel({ type: "agentProgress", done: true });
       };
       const stopKeepAlive = keepAlive();
@@ -14214,36 +10928,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (!tab || !tab.url) throw new Error("no active tab");
         route = routeFor(tab.url);
 
-        // Data questions come first, and on every route - "what's the gage
-        // height in Alaska" is answerable from anywhere, and shouldn't be
-        // hijacked by a control rule just because the USGS page is open.
-        // "model: <instruction>" skips every cheap path and puts the question
-        // to the model with the page's own tools. Without it the model is
-        // only ever reached when everything else has failed, so there is no
-        // way to see whether it would have got something right.
+        // "model: <instruction>" skips every cheap path and puts it to the model.
         const forceModel = /^\s*model:\s*/i.test(msg.instruction || "");
-        // "baseline:" forces the keyword scorer, which is no longer the main
-        // path but is kept so the two can be measured on the same pages. The
-        // comparison is the point: a rule-based scorer that fires events and
-        // a model that operates a site are different claims, and only one of
-        // them generalises past phrasings somebody anticipated.
+        // "baseline:" forces the keyword scorer, kept so the two can be compared on
+        // the same pages.
         const forceBaseline = /^\s*baseline:\s*/i.test(msg.instruction || "");
         const wanted = plainlyPut(String(msg.instruction || "")
           .replace(/^\s*model:\s*/i, "").replace(/^\s*baseline:\s*/i, ""));
-        // A condition has to be read before anything is pressed. "if the gage
-        // height is above three feet show me a year of data, otherwise show
-        // me a week" went to the span shortcut, which saw "a year", pressed
-        // 1 year, and said it had not needed the model - right by accident,
-        // since the river was at 3.27 ft, and it would have pressed 1 year at
-        // 0.5 ft too. Every shortcut below answers the words; none of them
-        // can answer "if". So none of them runs.
+        // A condition must be read before anything is pressed, so no shortcut runs.
         const conditional = !forceBaseline && IS_CONDITIONAL.test(wanted);
-        // What is wanted, without what is ruled out. The planners below read a
-        // request for every measurement it mentions, so "plot the stage rather
-        // than the flow" asked them for gage height and discharge both, and
-        // every one of them declined. The model still sees the whole request -
-        // it needs the exclusion to refuse the wrong control - but these only
-        // need to know what to fetch.
+        // What is wanted, without what is ruled out; the model still sees the whole
+        // request.
         const wantedOnly = String(wanted).replace(RULED_OUT, " ").replace(/\s+/g, " ").trim() || wanted;
 
         // "decide choice" / "decide plan": which way the model is asked.
@@ -14254,14 +10949,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             subtitle: modeSet[1].toLowerCase() === "choice" ? "the model chooses each step from the page's controls" : "the model plans, with the page's own rules first" } });
           return;
         }
-        // The model plans, where it can. Everything below this - the scorer,
-        // the manifests, the data lookups - runs when the model is not
-        // available or could not finish, and under "baseline:" on request.
-        // A date asked for, and a field on the page that takes one. This is
-        // as unambiguous as an instruction gets - there is nothing to
-        // interpret - and it was going nowhere: the model planned nothing
-        // for it, and the scorer searched for the nearest thing resembling a
-        // place, which for "august" is Augusta.
+        // The model plans where it can; everything below runs when it cannot, or
+        // under "baseline:". A date and a field that takes one need no model.
         if (!forceBaseline && !forceModel && !conditional && !ASKING_TO_READ.test(wanted)
             && splitIntoSteps(wanted).length === 1 && /\b\d{5}\b/.test(wanted)) {
           const zinv = await readInventory();
@@ -14290,8 +10979,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           const fields = ((dinv.ok && dinv.result && dinv.result.controls) || [])
             .filter((c) => !c.disabled && !c.hidden
               && (String(c.type || "").toLowerCase() === "date" || c.dateLike));
-          // One field takes it. Two and it is ambiguous - a start and an end
-          // are not the same date, and choosing between them is a guess.
+          // Exactly one date field, or it is a guess.
           if (fields.length === 1) {
             const f = fields[0];
             const call = { name: "pageFill", args: { selector: f.selector, text: wantDate } };
@@ -14323,33 +11011,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             });
             return;
           }
-          // No date field here, so saying so is the answer. Searching for
-          // something that resembles a place is not.
+          // No date field: said so, rather than searching for a place.
         }
 
-        // A self-test never needs a planner, and asking one first meant
-        // "diagnose" - the thing somebody types when nothing is working -
-        // waited on the very component it is meant to report on.
+        // "diagnose" never waits on a planner.
         if (/^\s*(diagnose|diagnostics?|debug|self ?test|why (is it |isn.t it )?(not )?working)\b/i.test(wanted)) {
           respond(await runDiagnostics());
           return;
         }
 
-        // "use qwen", "use 1b", "use 3b". The panel has a picker, but a
-        // setting somebody cannot confirm took effect is worse than none:
-        // two switches to a smaller model appeared to do nothing, and the
-        // cards kept saying Llama 3.2 3B and thirty-odd seconds a decision.
-        // This says what it stored and what is loaded now, and the next
-        // instruction loads the one that was asked for.
+        // "use qwen", "use 3b": stores the choice and says what is loaded now.
         const useModel = wanted.match(/^\s*use\s+(?:the\s+)?([a-z0-9. ]+?)\s*(?:model)?\s*$/i);
         if (useModel) {
           const picked = globalThis.WC_MODEL_BY_WORDS(useModel[1]);
           const pick = picked ? picked.id : null;
-          // Only when it actually names one. "use a linear scale" is an
-          // instruction about the page, and this was answering it with a
-          // list of models - a settings command helping itself to anything
-          // beginning with the word use. Where a model is not named, this
-          // is not a settings command and the page gets the sentence.
+          // Only when a model is actually named ("use a linear scale" is about the page).
           if (!pick && !/\bmodel\b/i.test(wanted)) {
             // fall through to the paths that act on the page
           } else if (!pick) {
@@ -14378,35 +11054,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           }
         }
 
-        // Instant where there is nothing to be intelligent about. One
-        // decision of the 3B measured 32.6 seconds on real hardware, and the
-        // page's own controls answered the same instruction correctly in
-        // under a second and a half - so a model decision is a toll worth
-        // paying on a request that needs judgment and pure waste on one
-        // where a single control on the page is named by the request word
-        // for word.
-        //
-        // Deliberately narrow, because the wide version of this is the
-        // rule-based system this project is trying not to be. All of it has
-        // to hold: one clause only, an instruction rather than a question,
-        // a pick that is clearly ahead of the runners-up, and that pick's
-        // own name accounting for every subject word in the request. Loose
-        // phrasing fails the last of those, which is exactly the case the
-        // model exists for.
-        // A value named in the request, and one place on the page that holds
-        // it. "change map to topographical" cost forty seconds of model time
-        // and then fell to the scorer, which could do it all along - and it
-        // is not a hard instruction: exactly one option anywhere on the page
-        // is called Topographic, so there is nothing to decide.
-        //
-        // Deliberately strict. The option's own name has to appear in the
-        // request, or be the start of a word in it - topographic inside
-        // topographical - and it has to be the only option on the page that
-        // does. Two candidates is a choice, and a choice is the model's.
-        // "search X" on a page with one search box is not a decision either.
-        // It cost forty-five seconds and a wrong press before: the model was
-        // offered typing and pressing and nothing that meant searching, so
-        // it pressed a link called Public Health.
+        // Instant where nothing needs judgment: one clause, an instruction, a pick
+        // clearly ahead whose own name covers every subject word. Likewise a value
+        // that exactly one option on the page is called, and "search X" with one
+        // search box.
         let askedSearch = SEARCH_CLAUSE.test(String(wanted));
         let searchSaid = wanted;
         if (!askedSearch && !forceBaseline && !forceModel && !conditional && splitIntoSteps(wanted).length === 1) {
@@ -14431,16 +11082,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             return;
           }
         }
-        // One clause, settled by the page where the page can settle it - the
-        // same resolver every chain step runs through: the result a search
-        // turned up, the first of a run, a list or box with its value, a
-        // control named outright, then the confirmation it made usable.
+        // One clause settled by the page, through the same resolver as chain steps.
         if (!forceBaseline && !forceModel && !conditional && isCommand(wanted) && splitIntoSteps(wanted).length === 1) {
           const step = await resolveStep(route.global, wanted, { narrow: true, exact: false }).catch(() => null);
-          // Only where the match covers the sentence. "Set the data format to
-          // tab delimited and include latitude and longitude" matched its
-          // first half and reported done; with a model ready, words the match
-          // left over are its to plan.
+          // Only where the match covers the sentence; leftover words go to the model.
           const covered = new Set(meaningfulWords(String((step && step.did) || "")));
           const leftOver = step ? meaningfulWords(wanted).filter((w) => !covered.has(w) && !CONTROL_VERB.test(w) && w.length > 2) : [];
           const modelHere = leftOver.length >= 2 ? await modelStatus().catch(() => null) : null;
@@ -14453,28 +11098,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           }
         }
 
-        // One control, named - and the sequence runner could already act on
-        // that while a single instruction could not.
-        //
-        // "Click A and click B" reached actOnExactlyNamedClause for each
-        // half; "click B" on its own went to the scorer, then the model.
-        // So the same words worked as part of a sentence and not alone,
-        // which is the inverse of the bug fixed when the sequence runner
-        // got this - and it is the same fix. Whatever a clause can do, the
-        // whole instruction can do when it is one clause.
-        //
-        // It carries everything namedByClause knows: the exact label, a
-        // misspelling of it, a label that is the stem of the word typed, and
-        // an ordinal saying which of several rows. A request for a row the
-        // page does not have is answered with how many there are, rather
-        // than handed on to be guessed at.
-        // A bare name counts as an instruction here, where it does not
-        // elsewhere. "Time Series" with no verb is not obviously a command -
-        // it could be a question about a chart - but a phrase that is one
-        // control's own name and nothing else on the page is not ambiguous
-        // whatever mood it is in, and typing a control's name is how most
-        // people ask for it. Questions are excluded outright, so "what is
-        // the time series" still reads rather than presses.
+        // One named control: what a clause in a sequence can do, a one-clause
+        // instruction can too (exact label, misspelling, stem, ordinal row). A bare
+        // control name with no verb counts as an instruction; questions are excluded.
         const bareName = !ASKING_TO_READ.test(wanted) && !CONTROL_VERB.test(wanted);
         if (!forceBaseline && !forceModel && !conditional && (isCommand(wanted) || bareName)
             && splitIntoSteps(wanted).length === 1) {
@@ -14489,20 +11115,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                 stats: [], rows: [], source: "this page" } });
             return;
           }
-          // A name worn exactly is already handled below, and handled more
-          // fully: those paths report the control's own before and after,
-          // which this cannot. So this steps in only where they would miss -
-          // a misspelling, a stem, an ordinal, or the page's own word for
-          // what was asked for.
-          //
-          // And one more: a control behind a menu. Those paths only consider
-          // what is on the page now, so an exactly-named control that is
-          // hidden until something is opened falls past all of them to the
-          // model. On droughtmonitor that is the whole navigation - a live
-          // run spent eleven to fifteen seconds of a 3B on each of ten
-          // requests that named their control word for word, and got them
-          // all right, which is ten decisions bought at full price for
-          // nothing that needed deciding.
+          // Only where the exact-name paths below would miss: a misspelling, a stem,
+          // an ordinal, the page's own word, or a named control behind a menu.
           const onlyOne = named.length === 1 ? named[0] : null;
           const behindADoor = !!(onlyOne && onlyOne.hidden && onlyOne.revealedBy);
           const did = (onlyOne && how && (how !== "exact" || behindADoor))
@@ -14510,8 +11124,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             : null;
           if (did) {
             respond({ ok: true, plannedBy: "exact-match",
-              // Named as it was when pressed: "Hide (Legend)" reads "Show
-              // Legend" afterwards, and the card said the opposite happened.
+              // The card uses the label as it was when pressed.
               display: {
                 title: String((onlyOne && onlyOne.label) || did.label || wanted).slice(0, 60),
                 subtitle: did.unconfirmed
@@ -14525,9 +11138,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           }
         }
 
-        // A date said whole against a run of Year / Month / Day lists, each
-        // list set to its part. "Set the end date to 3/15/2025" set the
-        // year alone; the month and day were no option's words.
+        // A whole date against Year/Month/Day lists.
         if (!forceBaseline && !forceModel && !conditional && isCommand(wanted) && splitIntoSteps(wanted).length === 1) {
           const dinv = await readInventory();
           const dated = dateGroupPlan(wanted, (dinv.ok && dinv.result && dinv.result.controls) || []);
@@ -14556,16 +11167,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           const flatO = (t) => String(t || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
           const said = flatO(wanted);
           // A control named word for word beats a value found inside a list.
-          //
-          // weather.gov has a link called "Puerto Rico/Virgin Islands" and,
-          // elsewhere on the same page, a "Warnings By State" dropdown with
-          // an option called "Virgin Islands". "Click Puerto Rico/Virgin
-          // Islands" matched the option, set that unrelated dropdown, and
-          // reported it as done - a confident wrong action, which is worse
-          // than the miss it looks like, because the page really did change.
-          //
-          // Part of a name matching part of a value is a guess. The whole
-          // name matching a control is not, and it wins.
           const LEAD_O = /^\s*(?:please\s+)?(?:click|press|tap|select|choose|pick|set|toggle|enable|disable|check|tick|open|show|hide)\s+/i;
           const bareO = flatO(String(wanted).replace(LEAD_O, ""));
           const namedExactly = ((oinv.ok && oinv.result && oinv.result.controls) || [])
@@ -14575,8 +11176,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               return !!l && (l === bareO || l === said);
             });
           const saidWords = said.split(" ").filter(Boolean);
-          // "clcik 30 days" is a click. The verb list is matched exactly
-          // everywhere, so one typo in it left no path matching at all.
+          // A misspelled leading verb comes off.
           if (saidWords.length > 1 && looksLikeMisspelledVerb(saidWords[0])) saidWords.shift();
           const hits = [];
           for (const c of ((oinv.ok && oinv.result && oinv.result.controls) || [])) {
@@ -14585,10 +11185,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             for (const o of (c.options || [])) {
               const t = flatO(o.text || o.value);
               if (!t || t.length < 4) continue;
-              // A list's own placeholder is not one of its values. "Select a
-              // State" opens with an option called State, so "set the state
-              // to wyoming" matched two options - the placeholder and the
-              // one meant - and two is a choice, so nothing happened.
+              // A list's placeholder is not one of its values.
               if (ownLabel.includes(t) || !String(o.value ?? "").trim()) continue;
               const spoken = said.includes(t)
                 || (t.length >= 5 && saidWords.some((w) => w.startsWith(t)));
@@ -14598,30 +11195,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           const distinct = [...new Set(hits.map((h) => h.text))];
           if (distinct.length === 1) {
             const holders = [...new Set(hits.map((h) => h.control.selector))];
-            // Only where the value is part of what was said rather than all
-            // of it. "Select alaska" against an option called Alaska is the
-            // whole request, and a button also called Alaska does not make
-            // it ambiguous - both are that one word, and the list is the
-            // older and better-tested answer. "Click Puerto Rico/Virgin
-            // Islands" against an option called Virgin Islands is a fragment
-            // matching a fragment, and there a control wearing the whole
-            // name is plainly the thing meant.
+            // Only where the value is part of what was said, not all of it.
             const wholeThing = distinct[0] === bareO || distinct[0] === said;
-            // Nor when a word of the request is a control's whole name: "use
-            // UTC time" names the UTC radio, and the Sort list's Time option
-            // is not what was meant.
+            // Nor when a word of the request is a control's whole name.
             const namedByWord = ((oinv.ok && oinv.result && oinv.result.controls) || []).some((c) => {
               const l = flatO(c.label);
-              // A switch or a button of that one name - not the list's own
-              // label ("pick the sierra nevada region" names the Region list).
+              // A switch or button of that one name, not the list's own label.
               const pressable = /^(?:radio|checkbox|button|submit)$/.test(String(c.type || c.kind || "").toLowerCase());
               return pressable && l && l !== distinct[0] && !/\s/.test(l) && l.length >= 3 && !CONTROL_VERB.test(l) && !c.disabled
                 && c.selector !== hits[0].control.selector && saidWords.includes(l);
             });
             if (holders.length === 1 && (wholeThing || !namedExactly) && !namedByWord) instantOption = hits[0];
-            // Not when the rest of the request names an option elsewhere:
-            // "pick the arkansas water division" set Geographic Location to
-            // Water Division, with "2 - Arkansas" in the division list.
+            // Not when the rest of the request names an option elsewhere.
             if (instantOption) {
               const used = new Set([...flatO(instantOption.option).split(" "), ...flatO(instantOption.control.label).split(" ")]);
               const left = saidWords.filter((w) => w.length > 2 && !used.has(w) && !CONTROL_VERB.test(w) && !/^(?:the|and|for|with|from|this|that|list|menu|option)$/.test(w));
@@ -14632,8 +11217,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           }
         }
         if (instantOption) {
-          // Behind a panel is still on the page - open the way in first, the
-          // same as the slower loop would.
+          // Behind a panel: open the way in first.
           if (instantOption.control.hidden && instantOption.control.revealedBy) {
             await invokeOnActiveTab("openDisclosure", [instantOption.control.revealedBy])
               .catch(() => null);
@@ -14644,12 +11228,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           const ran = await runVerified(route.global, call);
           const rr = (ran && ran.result) || {};
           const moved = didItMove(ran);
-          // Read the list back rather than asking whether the page moved.
-          // setSelect reports no before-and-after of its own and a select
-          // changing value shifts no signature this can see, so "select
-          // alaska" set the list to Alaska and then disowned it - the work
-          // done, the result thrown away, and a thirteen-second decision
-          // spent asking a model to do what had already happened.
+          // Read the list back to confirm the value.
           const reread = await readInventory();
           const nowIs = ((reread.ok && reread.result && reread.result.controls) || [])
             .find((c) => c.selector === instantOption.control.selector);
@@ -14658,16 +11237,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           const settledOn = holdsIt
             || String(rr.now || "") === String(instantOption.option)
             || moved;
-          // "pick the sierra nevada region and press go" set the region and
-          // stopped there, the Go beside it never pressed. Where the request
-          // asks for the press, the list's own button is pressed after it -
-          // the select submit clicks a button beside the list and never
-          // submits a whole form.
+          // "and press go": the list's own button is pressed after it.
           let pressed = null;
           if (ran.ok !== false && settledOn && THEN_PRESS_GO.test(wanted)
               && !(ran.result && ran.result.navigated)) {
-            // The button the request names, and only that one. Left to pick,
-            // the form's first submit on NOHRSC was its "-" - a day back.
+            // The button the request names, and only that one.
             const named = (String(wanted).match(THEN_PRESS_GO) || [""])[0]
               .replace(/^.*?\b(?:press|click|hit|tap)\s+(?:the\s+)?/i, "").replace(/\s+button\b.*$|[.!\s]+$/gi, "").trim();
             const sent = await runVerified(route.global,
@@ -14675,9 +11249,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             const how = sent && sent.result && sent.result.submitted;
             pressed = how === "button" || how === "change" ? how : null;
           }
-          // The other values the request gave, in lists that fill once this
-          // one is set: "pick ozone for 2024 in Iowa" set Ozone and stopped,
-          // the year and state lists still empty when it looked.
+          // The request's other values, in lists that fill once this one is set.
           const alsoSet = ran.ok !== false && settledOn && !pressed && !(ran.result && ran.result.navigated)
             ? await followSpokenOptions(route.global, wanted, [instantOption.control.selector],
               [`${instantOption.control.label || ""}: ${instantOption.option}`]).catch(() => [])
@@ -14709,49 +11281,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             .filter((w) => w.length > 2 && !verbFamily(w) && !CONTROL_VERB.test(w));
           if (subject.length) {
             const tools = await unifiedTools(route.global, wanted, { acting: true });
-            // The strongest evidence there is: the request, with its leading
-            // verb taken off, is the control's own name word for word. That
-            // needs no scoring and survives a near-tie, which scoring does
-            // not - "select data for same time span in prior year" scored
-            // close against "select data to graph on second y-axis", since
-            // they share their first two words, so the confident pick found
-            // a tie where the request was in fact exact. One match only: two
-            // controls with the same name is ambiguity, not certainty.
+            // The strongest evidence: the request without its verb is the control's
+            // name word for word. One match only.
             const pick = confidentPick(tools, wanted);
-            // Only the tools that set a state. Derived tools are named
-            // verb-first precisely so this is legible - click presses,
-            // toggle and choose set - and a state setter reports its own
-            // before and after, so this path can prove what it did instead
-            // of inferring it from the page moving.
-            //
-            // It also keeps this away from doorways. A press whose exact
-            // match turns out to be the accordion named after the layer
-            // opens the panel, changes the page, and proves nothing about
-            // the layer inside - and pressing it here and then handing on
-            // means the next path presses it again and closes it. "click
-            // flood inundation" is that case, and it belongs to the loop
-            // that goes three levels down, not to a fast path.
-            // Named, not excluded. A blacklist of "click" let openX through,
-            // and a map point is a navigation, not a setting - reaching one
-            // is the loop's job. Only the verbs that set a value qualify.
+            // Only tools that set a state (toggle, choose...), which report their own
+            // before and after. Keeps this away from doorways: an accordion named after
+            // a layer belongs to the slower loop.
             const setsState = pick
               && /^(toggle|choose|select|set|pick|enable|disable|type|fill)[A-Z]/
                 .test(String(pick.tool.name || ""));
             const fullyNamed = pick
               && namedCoverage(`${pick.tool.name} ${pick.tool.label || ""}`, subject)
                 === subject.length;
-            // A press, where the page says the thing it names is not a
-            // doorway. Excluding every click was what left "click learn
-            // about continuous data" waiting thirty-two seconds for a
-            // decision the page answered in a third of a second - and
-            // pressing a link is most of what anyone asks these sites to do.
-            //
-            // The distinction could not be made from the tool descriptors,
-            // which carry only a camelCase name; the inventory records it.
-            // An accordion named after a layer holds the layer, so "click
-            // flood inundation" is still the slower loop's work: it goes
-            // inside, and a shortcut that presses the header would report
-            // the job done having opened a panel.
+            // Or a press, where the inventory says the control is not a doorway.
             let pressable = false;
             if (fullyNamed && !setsState && /^click/i.test(String(pick.tool.name || ""))) {
               const inv = await readInventory();
@@ -14775,13 +11317,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             if (fullyNamed && (setsState || pressable)) instant = pick;
           }
         }
-        // The tool descriptors differ by route - a NOAA page offers its
-        // manifest's tools where a USGS one offers the page's own - so
-        // "click gage height" was instant on one site and cost a decision on
-        // the other, for the same checkbox named the same way. The page
-        // itself does not vary like that, so where the descriptors miss, the
-        // inventory is asked the same question: is exactly one control named
-        // this, and is it a real control rather than a way in to one.
+        // Where the route's tool descriptors miss, the inventory is asked the same
+        // question: is exactly one real control (not a way in) named this?
         if (!instant && !forceBaseline && !forceModel && !conditional && isCommand(wanted)
             && splitIntoSteps(wanted).length === 1) {
           const binv = await readInventory();
@@ -14793,20 +11330,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           const firstWord = whole.split(" ")[0];
           const bareTyped = looksLikeMisspelledVerb(firstWord)
             ? whole.split(" ").slice(1).join(" ") : bare;
-          // Switches only. A press has nuances this does not know - a link
-          // to a bare "#" did nothing while one carrying a view in its
-          // fragment did something real, and the path below can tell those
-          // apart - and pressing here and handing on would press it twice.
-          // A checkbox or radio has its own state, which settles it.
-          // Uniqueness judged across everything the page offers, not across
-          // the subset this path happens to handle. airnow carries both a
-          // link and a radio called "Interactive Map": counting only
-          // switches made the name look unambiguous, so the radio was found
-          // already on and the request answered "nothing to change" while
-          // the link nobody had ruled out sat there unclicked.
-          //
-          // A name two different controls answer to is ambiguous however the
-          // paths are divided up, and ambiguity is the model's to resolve.
+          // Switches only (a checkbox or radio settles it by its own state); presses
+          // have nuances the path below handles. Uniqueness is judged across everything
+          // the page offers, so a link and a radio with one name stay ambiguous.
           const answersTo = (c) => {
             if (c.disabled || c.hidden || c.confidence === "low" || c.opensPanel) return false;
             const l = flatB(c.label);
@@ -14848,22 +11374,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           }
         }
 
-        // A span asked for, and one control on the page offering it. "click a
-        // month" could not be placed by a 1.5B - it answered "Explore USGS
-        // Water Data" - and there is nothing to place: the page has a
-        // control called 30 days and a month is thirty days. Any phrasing of
-        // any span, on any page carrying one, with nothing written per site.
-        // Not gated on there being an imperative verb. "i want a full year"
-        // asks for something as plainly as "click 1 year" does, and the verb
-        // list does not have want in it - nor should it, since the list is
-        // for recognising presses. What disqualifies a span here is being a
-        // question: "how many days of data are there" is asking, not asking
-        // for.
+        // A span asked for, and one control offering it ("a month" is "30 days"), on
+        // any page. No verb needed ("i want a full year"); only a question is
+        // excluded.
         const looksAsking = /^\s*(what|how|why|when|where|which|who|is|are|was|were|does|do|did|can|could|should|would)\b/i
           .test(wanted) || /\?\s*$/.test(wanted);
-        // "explain in plain language what this week's map is showing" is a
-        // request to read, and looksAsking - built for "how many days" - did
-        // not know explain.
+        // Requests to read are excluded too.
         const askedDays = (!forceBaseline && !forceModel && !conditional && !looksAsking
           && !ASKING_TO_READ.test(wanted) && !A_MOMENT_NOT_A_SPAN.test(wanted)
           && !A_STEP_IN_TIME.test(wanted)
@@ -14874,12 +11390,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           const spans = ((dinv2.ok && dinv2.result && dinv2.result.controls) || [])
             .filter((c) => !c.disabled && c.confidence !== "low" && !c.opensPanel
               && setsATimeWindow(c.label) && sameSpan(askedDays, daysInPhrase(c.label)));
-          // No button offers that span, but a box takes a number of days.
-          // "set the time span to the last 14 days" on a gauge page opened
-          // Change time span and stopped: there is no 14 days button, and
-          // the "Days before today" box inside the panel is the control
-          // that does exactly this. One such box only, and only where no
-          // button already offers the span.
+          // No button offers the span but one box takes a number of days: fill it.
+          // One such box only, and only where no button offers the span.
           if (!spans.length) {
             const boxes = ((dinv2.ok && dinv2.result && dinv2.result.controls) || [])
               .filter((c) => !c.disabled && TEXT_INPUT_KINDS.has(String(c.type || "").toLowerCase())
@@ -14909,8 +11421,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               }
             }
           }
-          // One only. A page offering both "30 days" and "Monthly summary"
-          // is asking which was meant, and that is a question for the model.
+          // One only; two matching controls are a question for the model.
           if (spans.length === 1) {
             const only = spans[0];
             await revealFirst(only);
@@ -14943,40 +11454,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (instant) {
           const ran = await runVerified(route.global, { name: instant.tool.name, args: instant.args });
           const r = (ran && ran.result) || {};
-          // Reported, never guessed at - the same standard every other path
-          // is held to. A tool that ran without being able to prove anything
-          // says so rather than claiming success.
+          // Reported, never guessed at.
           const moved = didItMove(ran);
-          // Proof, or it does not get to answer. A fast path that reports
-          // "ran - could not check whether the page changed" would be
-          // standing in front of the loop that opens the disclosure and
-          // finds the real control - which is how flood inundation gets
-          // switched on, and it is three levels down. Unproven means this
-          // was not the answer, so the slower paths get their turn.
-          // Asked to switch something on, only that control's own before and
-          // after is proof - a click that moved the page may only have
-          // opened the panel the real control sits in, which is how "select
-          // flood inundation" ends up reporting success having switched
-          // nothing on. For a plain press, moving the page is the job.
+          // Proof, or it does not answer: unproven hands on to the slower paths.
+          // Asked to switch something on, only the control's own before and after is
+          // proof; for a plain press, moving the page is the job.
           const ownState = r.itChanged === true
             || (r.itChanged === false && (r.now === true
               || (instant.args && instant.args.value !== undefined
                 && String(r.now) === String(instant.args.value))));
           const stateAsked = STATE_COMMAND.test(wanted);
-          // Opening a panel is never the answer here. If the one control
-          // the request named exactly turns out to be a doorway, what was
-          // asked for is inside it, and finding things inside things is
-          // what the slower loop is for.
+          // Opening a panel is never the answer here.
           const onlyOpened = r.opened === true;
           const proved = !onlyOpened && (stateAsked ? ownState : (ownState || moved));
-          // When to hand on instead of answering. Only where the control's
-          // own state says outright that it did not happen - that is
-          // evidence, and the real control is somewhere else on the page.
-          // A plain press whose effect cannot be seen is not evidence:
-          // absence of it is not evidence, and going on to press the next
-          // thing is the move that does harm. That case reports what it
-          // knows and stops, which is the same standard every other path
-          // is held to.
+          // Hand on only when the control's own state says it did not happen; an
+          // unseen effect is not evidence, so that case reports and stops.
           const disproved = onlyOpened
             || (stateAsked && r.itChanged === false && !ownState);
           if (ran.ok !== false && !disproved) {
@@ -14990,22 +11482,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                     ? (r.itChanged ? `${r.control}: ${r.was} \u2192 ${r.now}`
                       : `${r.control} was already ${r.now} - nothing to change`)
                     : moved ? "the page changed"
-                    // Not "could not check". The page signature was compared
-                    // either side of the press and did not move, which is
-                    // evidence rather than the absence of it - a dead link
-                    // is a real outcome and saying so is the honest report.
+                    // The page signature was compared and did not move: "nothing changed".
                     : "nothing on the page changed",
-                  // Not "so this may not have been the right control". The
-                  // note directly beneath this says the request named one
-                  // control on this page exactly - which it did, or this
-                  // path would not be running - so casting doubt on the
-                  // choice contradicts it in the same card. What is unknown
-                  // is the effect, not the control: a link to another page,
-                  // an external tab, a handler this cannot see. Four of the
-                  // twenty-four rows in a live run read as doubtful when
-                  // the press was right and only the outcome was invisible,
-                  // which is a false negative in every benchmark built on
-                  // these cards.
+                  // The doubt is about the effect, not the control, which the request named
+                  // exactly.
                   proved ? null : "which a link away from here or an external"
                     + " tab would also look like",
                 ].filter(Boolean).join(" \u00b7 "),
@@ -15018,25 +11498,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             });
             return;
           }
-          // It could not run at all, so nothing has been touched and the
-          // model gets its turn - which is what it is for.
+          // It could not run at all: the model gets its turn.
         }
 
-        // Instant when certain, for compound instructions too.
-        //
-        // The single-clause path above has always skipped the model where the
-        // words name one control exactly. A sentence with two of those in it
-        // did not: every compound instruction went to the model first, and
-        // with an 8B at forty-five seconds a turn, "zoom in and search
-        // alaska" - a button and a search box, neither of them a decision -
-        // could run for six minutes before the page ever got a look.
-        //
-        // So the clauses are resolved first, and the model is only asked if
-        // any of them is genuinely a question. Nothing is pressed while
-        // deciding that: resolving is a read of the inventory, and if a
-        // single clause is unclear the whole thing goes to the model
-        // untouched, because half an instruction done by the page and half by
-        // the model is the worst of both.
+        // Instant for compound instructions too: every clause is resolved first
+        // (reading only), and if any is unclear the whole request goes to the model
+        // untouched.
         if (!forceBaseline && !forceModel && !conditional && isCommand(wanted)) {
           const clauses = splitIntoSteps(wanted);
           if (clauses.length > 1 && clauses.length <= 6) {
@@ -15057,8 +11524,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                 }
                 const did = await plan.run().catch(() => null);
                 if (!did) anyFailed = true;
-                // A page that could not be read around the press is said so,
-                // not reported as done or as nothing changed.
+                // A page that could not be read around the press is said so.
                 rows.push({
                   name: plan.label || clause,
                   value: !did ? "failed" : did.unconfirmed ? "ran" : did.changed === false ? "nothing changed" : "done",
@@ -15080,9 +11546,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                 });
                 return;
               }
-              // Something did not take. The model is told nothing about what
-              // already happened, so rather than half-doing it twice, the
-              // report says what ran and stops.
+              // Something did not take: report what ran and stop.
               respond({
                 ok: false, plannedBy: "exact-match",
                 error: "part of that did not take",
@@ -15101,11 +11565,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           // Started here if nothing has started it: this request needs it.
           const status = (await startModelIfIdle().catch(() => null)) || await modelStatus();
           if (!status || !status.ready) {
-            // Named, and with its progress where there is any. "The local
-            // model is still loading" gave no way to tell whether a model
-            // just chosen in the settings was the one loading, or how far
-            // off it was - and a 1GB download with no figure beside it is
-            // indistinguishable from something stuck.
+            // Which model is loading, and how far along.
             const which = modelName(status && status.model);
             modelSkipped = !status ? "the local model is not answering"
               : status.hasGpu === false
@@ -15114,10 +11574,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                 ? `${which} is still loading${status.progress ? ` - ${status.progress}` : ""}`
                   + " - this answer came from the page's own controls"
               : `${which} has not started yet`;
-            // Why it will not start, where the machine is the reason. "Has
-            // not started yet" is true of a model that is loading and of one
-            // that cannot load at all, and only the second needs a different
-            // model chosen.
+            // Why it will not start, where the machine is the reason.
             const gpu = status && status.gpu;
             if (gpu && gpu.ok !== false && !(status && (status.loading || status.ready))) {
               const id = (status && status.model) || WC_DEFAULT_MODEL;
@@ -15130,11 +11587,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               }
             }
           }
-          // Asked for the model by name and it cannot answer: say so. Quietly
-          // handing the request to the page defeats the only purpose the
-          // prefix has, which is to see what the model does with something -
-          // and an answer from somewhere else, on a card that looks like any
-          // other, is worse than no answer when checking is the whole point.
+          // "model:" with no model ready says so rather than answering another way.
           if (forceModel && !(status && status.ready)) {
             respond({
               ok: false, plannedBy: "model",
@@ -15152,32 +11605,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           if (status && status.ready) {
             modelTried = true;
             modelUsed = (status && status.model) || null;
-            // The whole request planned in one call, before any splitting
-            // of the sentence here: one prefill where the per-part loop paid
-            // one per part, and the model sees the request whole rather than
-            // as the pieces a regex made of it. The page carries out and
-            // checks each step. A plan of nothing falls through to the
-            // per-step loop below.
-            // Anything that is not a question: "represent missing data as an
-            // empty string" has no verb this code knows, and the model is the
-            // one to say whether the page can do it.
-            // One step's request only. A chain's later parts depend on what its
-            // earlier parts reveal - RadarViz's search results, FIMS's scenario
-            // list - and planned all at once over the page as it first stood,
-            // the model was asked to pick controls that did not exist yet. A
-            // chain runs part by part below, each part planned over the page
-            // as it is when its turn comes.
-            // Closed menus that show nothing of what they hold are looked
-            // inside once, so whatever decides next is shown their items,
-            // each behind its menu (peekClosed in the page reader). Not for a
-            // request the page already names whole. Questions too: "where are
-            // the police stations" is answered by the layer of that name.
+            // The whole one-step request planned in one call; the page runs and checks
+            // each step. A chain runs part by part below, each planned over the page as
+            // it is then. Closed menus are peeked into once so their items are visible,
+            // unless the request names something showing whole.
             {
               const shown = await readInventory();
               const showing = ((shown.ok && shown.result && shown.result.controls) || []).filter((c) => !c.hidden);
-              // Or a request asking what something holds: "open infrastructure
-              // and tell me what layers it has" names the menu, and the answer
-              // is what is inside it.
+              // Or a request asking what something holds.
               if (!wholeNamedAmong(wanted, showing) || /\b(?:what|which)\b/i.test(askedAs)) {
                 const peeked = await invokeOnActiveTab("peekClosed", [{}]).catch(() => null);
                 const seen = (peeked && peeked.ok && peeked.result && peeked.result.peeked) || [];
@@ -15190,8 +11625,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             if (!ASKING_TO_READ.test(wanted) && !QUESTION_LED.test(wanted) && splitIntoSteps(wanted).length <= 1) {
               const looked = await sectionsFirst(route.global, wanted).catch(() => null);
               if (looked) { respond(looked); return; }
-              // Choice, where the page could not settle it: the controls to the
-              // model, and it picks. Unsure, or no pick, and the planner has it.
+              // Choice mode where the page could not settle it; unsure or no pick goes to
+              // the planner.
               if (await decisionMode() === "choice" && !carriesAValue(wanted)) {
                 const chosen = await chooseAndAct(route.global, wanted).catch((e) => { debugLog(`[choice] threw: ${String((e && e.message) || e)}`); return null; });
                 if (chosen) { respond(choiceCard(route.global, wanted, chosen, modelName(modelUsed))); return; }
@@ -15214,32 +11649,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                 return;
               }
             }
-            // One part at a time, each with its own turn budget, so a
-            // two-part instruction is two short runs rather than one long
-            // one that may never reach the second half.
+            // One part at a time, each with its own turn budget.
             const parts = splitIntoSteps(wanted);
             let agent;
-            // Fourteen, as in the page-only path. At six, a ten-step task fell
-            // through to a single run, whose search shortcut typed the whole
-            // sentence into the search box.
+            // Up to fourteen parts.
             if (parts.length > 1 && parts.length <= 14) {
-              // One clock for the whole instruction rather than one per
-              // part - four parts at thirty seconds each is two minutes of a
-              // panel saying "still running", which reads exactly like a
-              // hang. But a flat sixty seconds starved the later parts: on
-              // hardware where a turn is fifteen seconds, part one spent the
-              // budget and part two got two turns and "ran out of time"
-              // without doing anything. It scales with the parts now, and is
-              // still capped, because a request has to end.
-              // Sized against what a turn costs here, not against a guess.
-              // At thirty-two seconds a turn, forty-five seconds a part let
-              // the first part finish and left the second unable to complete
-              // a single decision - which is exactly what "ran out of time
-              // on select data for same time span in prior year" was.
+              // One clock for the whole instruction, scaled by parts and by what a turn
+              // costs here, and capped.
               const perPart = Math.max(turnBudgetMs(), Math.round(lastTurnMs * 2.5) || 0);
-              // The overall cap scales too: four minutes was the whole of a
-              // four-part instruction when a turn cost ten seconds, and is
-              // less than two turns of an 8B.
+              // The overall cap scales too.
               let together = Date.now() + Math.min(perPart * parts.length, Math.max(240000, perPart * 3));
               const chainCredit = pageWaitCredit();
               const all = [];
@@ -15249,15 +11667,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               let lastSearchInChain = null;
               for (const part of parts) {
                 together += chainCredit();
-                // A part that names one control on the page as it now is -
-                // after the parts before it ran - needs no decision. The
-                // all-at-once check above plans every part before pressing
-                // anything, so a list that fills in only once the one before
-                // it is chosen ("select Mississippi as the basin, then select
-                // Vicksburg") made the whole sentence uncertain, and a 3B
-                // spent a minute and a half on it and picked the wrong
-                // station. Checked here, part by part, it is certain when its
-                // turn comes.
+                // A part that names one control on the page as it now is needs no decision,
+                // checked when its turn comes.
                 let beforeStep = null;
                 if (!forceModel) {
                   const step = await resolveStep(route.global, part, { lastSearch: lastSearchInChain, exact: false, lateLooks: 2 });
@@ -15269,8 +11680,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                       continue;
                     }
                     if (step.kind === "pick") lastSearchInChain = null;
-                    // Ran but unread is not "changed", and left alone because
-                    // it was already so is not a warning.
+                    // Ran but unread is not "changed"; already so is not a warning.
                     all.push({ did: step.did, ok: true,
                       changed: step.unconfirmed ? false : step.changed,
                       unconfirmed: !!step.unconfirmed,
@@ -15280,12 +11690,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                   }
                   beforeStep = step === null ? await invokeOnActiveTab("inventory", [{ includeHidden: true }]).catch(() => null) : null;
                 }
-                // The part planned in one call over the page as it now is; the
-                // step-by-step loop only where the plan did nothing.
-                // One part of a chain is one thing: the control, and at most
-                // the panel that holds it. Twelve guesses at "clear the cached
-                // data" pressed whatever was nearby.
-                // In choice mode the model picks the part's control first.
+                // Each part: choice first in choice mode, then one planned call, then the
+                // step loop only if the plan did nothing.
                 const chosenPart = isCommand(part) && !carriesAValue(part) && await decisionMode() === "choice"
                   ? await chooseAndAct(route.global, part).catch(() => null) : null;
                 const planned = chosenPart ? null : isCommand(part) ? await planWithModel(route.global, part, { maxSteps: 2 }).catch(() => null) : null;
@@ -15294,49 +11700,28 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                   ? { ok: true, history: planned.history, tookMs: planned.tookMs }
                   : await runModelAgent(route.global, part, { maxSteps: 4, deadlineAt: together, chain: false, onlyModel: forceModel })
                     .catch((e) => ({ ok: false, error: String((e && e.message) || e), history: [] }));
-                // A button the model's step made usable is its confirmation
-                // as much as a page-matched step's is.
+                // A button the model's step made usable is its confirmation.
                 if (!forceModel && (one.history || []).some((h) => h.changed || h.ok)) {
                   const confirmed = await pressConfirmIfRevealed(route.global, part, beforeStep).catch(() => null);
                   if (confirmed) (one.history || []).push({ did: `${confirmed.label}`, ok: true, changed: true, outcome: "pressed to confirm the step" });
                 }
                 for (const h of one.history || []) all.push(h);
-                // Which part it was still on. "ran out of time" on its own
-                // does not say what was left undone.
+                // Which part it was on when time ran out.
                 if (one.outOfTime) { flags.outOfTime = true; flags.ranOutOn = part; }
                 if ((one.history || []).some((h) => h.satisfied)) flags.satisfied = true;
                 flags.tookMs = (flags.tookMs || 0) + (one.tookMs || 0);
                 if (one.said) flags.said = one.said;
                 if (one.ranOut) flags.ranOut = true;
-                // Carried, not flattened into a history row. The answer was
-                // being pushed in as text and then thrown away - so "click
-                // revisions and what is the discharge" ran both halves and
-                // returned no answer at all, and a compound question whose
-                // parts only answer failed the caller's "did anything
-                // happen" test and fell through to be asked again.
+                // Answers are carried, not flattened into history rows.
                 if (one.answer) answers.push(one.answer);
                 if (!one.ok) { failed = one.error || "the model got no further"; break; }
-                // A part the model would not even attempt - no step taken
-                // and nothing answered - is the strongest signal there is
-                // that it is not going to do the rest either, and every
-                // further part costs its whole budget before anything else
-                // is allowed to try. "click select data to graph on second
-                // y-axis and select data for same time span in prior year"
-                // spent the model's entire ninety seconds producing nothing
-                // and then the baseline did the work anyway. A part that
-                // acted and changed nothing is different, and carries on.
+                // A part the model would not attempt at all ends the chain.
                 if (!(one.history || []).length) {
                   failed = "the local model did not attempt this step";
                   break;
                 }
               }
-              // A later part failing does not undo an earlier part that
-              // worked. Reporting the whole run as failed sends this to the
-              // keyword scorer, which starts the instruction again from the
-              // beginning: "click related links and click revisions" clicked
-              // Related links, failed on revisions, and then clicked Related
-              // links a second time. Anything done or answered makes this
-              // the result, partial and labelled as partial.
+              // A later failure does not undo earlier parts: partial, and labelled so.
               const moved = all.some((h) => h.changed || h.satisfied) || answers.length > 0;
               agent = {
                 ok: !failed || moved,
@@ -15346,30 +11731,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                 parts: parts.length, stoppedAt: failed || null, ...flags,
               };
             } else {
-              // A question is answered by reading, not by pressing things,
-              // so it does not need the turns an action sequence needs. A
-              // pure data question was spending a full run clicking controls
-              // before the lookup paths below ever got a look at it.
+              // A question needs fewer turns than an action.
               agent = await runModelAgent(route.global, wanted,
                 { maxSteps: isCommand(wanted) ? 6 : 3, onlyModel: forceModel }).catch((e) => ({
-                // history included. Without it the next line asks an
-                // undefined for .some and the panel reports "Cannot read
-                // properties of undefined" about our own crash, as though
-                // it were something the page had done.
+                // history included, so a crash here is not reported as the page's.
                 ok: false, error: String((e && e.message) || e), history: [] }));
             }
-            // A step that found the page already as asked counts. Requiring
-            // a change meant "click gage height" on an already-on control
-            // was treated as the model getting nowhere, and the instruction
-            // ran a second time below to reach the same answer.
-            // A press that ran on a control the request names counts, even
-            // where nothing could be seen to change. "open the paleoclimate
-            // page" pressed the Paleoclimate link and then reported that
-            // nothing here clearly does that - the click was handled without
-            // moving anything this can measure, so a correct action was
-            // described as a refusal after it had already happened. Saying
-            // "ran, but nothing visibly changed" is the honest version;
-            // claiming nothing was done is not.
+            // Counts as done: a step that found the page already as asked, or a press of
+            // a named control with no visible change ("ran, nothing visibly changed").
             const didSomething = agent && (agent.history || []).some((h) => h.changed || h.satisfied
               || (h.ok !== false && !h.unrelated && h.did && !/^read |^opened /.test(h.did)));
             if (agent && agent.ok && (agent.answer || didSomething)) {
@@ -15378,24 +11747,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                 ok: true, plannedBy: agent.fromData ? "page-data" : "model", steps: agent.history, answer: agent.answer || undefined,
                 display: {
                   title: agent.answer
-                    // The first sentence as the headline, the whole thing
-                    // below it. An explanation is three sentences and this
-                    // was the only place it was shown, cut at sixty
-                    // characters - so "read the data off the page and
-                    // explain it" ended mid-word, every time.
+                    // The first sentence as the headline, the whole answer below.
                     ? headlineOf(agent.answer)
                     : String((acted[acted.length - 1] || {}).label || "Done").slice(0, 60),
                   answer: agent.answer ? String(agent.answer).slice(0, 1200) : undefined,
-                  // Every turn counted, reads included: a turn is a turn of
-                  // the model, and hiding the reads makes a two-action run
-                  // read as one and understates what it cost.
+                  // Every turn counted, reads included.
                   subtitle: [
                     `${agent.history.length} step${agent.history.length === 1 ? "" : "s"}`
                       + ` (${acted.length} on the page), `
-                      // Credit where it is due, and not where it is not. A
-                      // run the model never saw was still being reported as
-                      // its work, which is the same dishonesty as a card
-                      // claiming an action that did not happen.
+                      // Credit the model only for what it did.
                       + (agent.fromList
                         ? "read off the list this page offers, without asking the model"
                         : agent.fromWords
@@ -15407,25 +11767,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                         : "decided by the local model"),
                     agent.history.some((h) => h.unrelated)
                       ? "some steps acted on controls your words did not name" : null,
-                    // Said in words, not left as a blank column. "Nothing to
-                    // change" is a real answer and the reason this run is
-                    // not reported as having failed.
+                    // "Already set that way" is an answer.
                     acted.length && acted.every((h) => h.satisfied)
                       ? "the page was already set that way" : null,
                     agent.outOfTime
                       ? (agent.ranOutOn ? `ran out of time on "${String(agent.ranOutOn).slice(0, 40)}"`
                         : "ran out of time")
                       : agent.ranOut ? "stopped at the step limit" : null,
-                    // Said, not swallowed. A run that stopped half way
-                    // through reported the half it did as a plain success.
+                    // A run that stopped part way says so.
                     agent.stoppedAt ? `did not finish: ${String(agent.stoppedAt).slice(0, 70)}`
                       : agent.gaveUp ? `stopped because ${String(agent.gaveUp).slice(0, 70)}` : null,
                   ].filter(Boolean).join(" \u00b7 "),
                   stats: [
                     { label: "steps", value: String(agent.history.length) },
-                    // Where the time went, because "it was slow" and "the
-                    // model took nine seconds a turn" call for different
-                    // fixes, and only one of them can be acted on.
+                    // Where the time went.
                     ...(agent.tookMs ? [{ label: "took", value: `${(agent.tookMs / 1000).toFixed(1)}s` }] : []),
                     ...(agent.history.some((h) => h.thoughtMs)
                       ? [{ label: "model",
@@ -15440,9 +11795,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                     name: String(h.did).slice(0, 50),
                     value: h.ok === false ? "failed"
                       : h.changed ? "changed" : h.satisfied ? "already so" : h.unconfirmed ? "ran" : "",
-                    // Its own reason first, where it gave one: "a month is 30
-                    // days" says more about whether a choice was thought
-                    // through than any outcome line can.
+                    // The model's own reason first.
                     meta: [
                       h.why ? `"${h.why}"` : null,
                       h.unrelated ? `nothing in what you asked names "${h.unrelated}"` : null,
@@ -15456,22 +11809,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               });
               return;
             }
-            // Kept for the card below, which is the only place anyone can
-            // read it. A reply that could not be used is the evidence for
-            // what to change - the prompt, or the model - and it was being
-            // discarded at exactly the moment it mattered.
+            // Kept for the card: an unusable reply is the evidence for what to change.
             modelSaid = (agent && agent.said) || null;
             modelGaveUp = (agent && (agent.gaveUp || agent.error)) || null;
-            // A model that was asked and got nowhere does not hand the job
-            // to the scorer. See below.
-            //
-            // But one that never answered was not asked anything it could
-            // refuse. A timeout or an empty reply before a single step is the
-            // machine failing, not the model judging the request - and the
-            // page's own matching is what every machine without a model gets.
-            // "Open the stations tab" ran in six seconds with no model and
-            // came back "nothing here clearly does that" with one that timed
-            // out on its first turn.
+            // A model asked and got nowhere does not hand the job to the scorer, but one
+            // that never answered (timeout, empty reply) does: that is the machine
+            // failing, not the model judging.
             if (agent && !(agent.history && agent.history.length)
                 && (agent.outOfTime || agent.modelUnavailable || /did not answer in time|timed out|usable JSON|no reply|empty reply/i
                   .test(String(agent.error || agent.gaveUp || "")))) {
@@ -15480,30 +11823,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           }
         }
 
-        // The scorer does not act on what the model could not work out.
-        //
-        // It ranks words against labels; it does not understand a request,
-        // so on phrasing the model could not place it will still find a best
-        // candidate and press it. That is where every wrong action on a real
-        // page came from - HUC-06 for HUC-08, Ada County for Alaska, Augusta
-        // for a date in August - and it is the behaviour this project was
-        // asked to stop behaving like. An instruction the model was given
-        // and could not place is one nothing here clearly does, and saying
-        // so is the answer.
-        //
-        // Narrow on purpose. Only where the model was actually asked, so a
-        // machine without WebGPU still has a working tool. Only for
-        // instructions that act, so questions still reach the lookups. Never
-        // under "baseline:", which exists to run the scorer on the same
-        // pages and measure it. And never before the instant paths above,
-        // which do not guess: they act on what the request names word for
-        // word, or not at all.
-        // Unless the request names something on the page word for word. The
-        // instant paths above only take single-clause instructions, so
-        // "click A and click B" - both named exactly - would otherwise be
-        // refused for want of a model decision, when there is nothing here
-        // to decide either. Certainty is certainty whether it arrives in one
-        // clause or two.
+        // The scorer does not act on what the model could not work out: ranking
+        // words against labels always finds a candidate, which is where wrong actions
+        // came from. Only where the model was asked, only for actions, never under
+        // "baseline:". Unless the request names something on the page word for word.
         let namesSomethingExactly = false;
         if (modelTried && isCommand(wanted) && !forceBaseline) {
           const ninv = await readInventory();
@@ -15541,41 +11864,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
         const dataCall = forceModel ? null : planDataTool(wantedOnly, route);
 
-        // Control is the primary job, so an instruction phrased as an action
-        // is not diverted into answering about the page. "set the parameter
-        // to gage height" acts; "gage height in Alaska" answers. Only a
-        // question reaches the data paths first - a command falls through to
-        // them below if nothing on the page turned out to match.
-        // "What can I do here" is neither a command nor a data question, and
-        // would otherwise be matched against control labels word by word.
-        // About this tool, not about the page: "what can I search stations by"
-        // is a question about CDEC's form, and was answered with a list of
-        // WebMCP tools.
+        // An action is not diverted into answering about the page; only a question
+        // reaches the data paths first. "What can I do here" lists capabilities;
+        // "what can I search by" is about the page.
         if (/\bwhat can you\b|^\s*what can i do(?:\s+here)?\s*\??\s*$|\bwhat( is|'s)? (possible|available|supported)\b|\bhelp\b|\bwhat do you do\b|\bcapabilities\b/i.test(wanted)) {
           respond(await buildCapabilities());
           return;
         }
 
         const commandLike = !forceModel && isCommand(wanted);
-        // An instruction that names an end state rather than a one-off press.
-        // Four separate paths need to know the difference - acting is proof
-        // for a click, but only a control's own before and after is proof
-        // that something was switched on - so it is settled once, here.
+        // An end-state instruction, settled once here.
         const stateCommand = STATE_COMMAND.test(wanted);
 
-        // Real tasks are sequences - "switch to Alaska then show discharge".
-        // Split only where both halves independently plan to something, so an
-        // instruction that merely contains "and" is left alone.
+        // Sequences split only where each half plans to something.
         if (commandLike) {
-          // "And" joins steps as often as "then" does - "click forecasts and
-          // outlooks and click key messages" ran only the first half, because
-          // nothing here split on a bare "and". It cannot simply be added to
-          // the list: the first half of that same sentence is the name of a
-          // control, "Forecasts and Outlooks", and splitting inside it would
-          // destroy the instruction rather than sequence it. So a bare "and"
-          // separates steps only where a verb follows it, which is what makes
-          // the second half an instruction rather than the rest of a name.
-          // Without the model:/baseline: prefix, which is not a step.
+          // A bare "and" separates steps only where a verb follows ("Forecasts and
+          // Outlooks" is a name). The model:/baseline: prefix is not a step.
           const asked = String(msg.instruction || "").replace(/^\s*(?:model|baseline):\s*/i, "");
           let parts = splitIntoSteps(asked);
           const loose = parts.length === 1 ? sharedVerbLoose(parts[0]) : null;
@@ -15584,9 +11888,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             const inv = await invokeOnActiveTab("inventory", [{ includeHidden: true }]).catch(() => null);
             const labels = ((inv && inv.ok && inv.result && inv.result.controls) || []).map((c) => c.label);
             const flatL = (t) => String(t || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").replace(/\bthe\b/g, " ").replace(/\s+/g, " ").trim();
-            // A verb and one control's whole name is one step, whatever is in
-            // the name: "click Yosemite: Then and Now" was cut at "then" and
-            // pressed a link called Yosemite.
+            // A verb plus one control's whole name is one step ("Yosemite: Then and Now").
             const rest = flatL(asked.replace(/^\s*(?:please\s+)?(?:click|press|tap|open|select|choose|pick|show|view|go\s+to)\s+(?:on\s+)?/i, ""));
             if (parts.length > 1 && rest && labels.some((l) => flatL(l) === rest)) parts = [asked];
             else if (loose && !labels.some((l) => flatL(l).includes(flatL(loose.joined)))) parts = loose.parts;
@@ -15596,29 +11898,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               if (named && !labels.some((l) => flatL(l) === flatL(parts[0]))) parts = [period.rest, `show ${named}`];
             }
           }
-          // Eight, not four. A five-part instruction fell out of the sequence
-          // and was handled as one command, which on the page tested pressed
-          // Reset - a step from the middle of the sentence, chosen alone.
-          // Falling through to "do part of it" is worse than the length.
-          // Fourteen: a real task on a stepped app is ten clauses - site, date,
-          // time, product, resolution, scan, tab, setting, action - and at
-          // eight the whole sentence fell through to a single instruction
-          // that set the year and stopped.
+          // Up to fourteen parts.
           if (parts.length > 1 && parts.length <= 14) {
-            // "Search fremont, ca, usa and click on it" split correctly and
-            // then failed on the second half, because "click on it" is three
-            // stop words and names nothing at all. A step with nothing of its
-            // own to name is about the thing the step before it named - that
-            // is what "it" is for, and carrying the subject forward is the
-            // whole of what a person means by it.
+            // "click on it" carries forward what the step before named.
             let carried = "";
             const resolved = parts.map((part) => {
               const own = meaningfulWords(part)
                 .filter((w) => !verbFamily(w) && !CONTROL_VERB.test(w) && w.length > 2);
               if (own.length) { carried = own.join(" "); return part; }
-              // Except shutting something. "Open the menu, go to reports and
-              // close it" means the report that just opened, whose button
-              // says "Close" - and "close it reports" matched nothing.
+              // Except closing something.
               if (/^\s*(?:close|dismiss|exit|cancel|hide)\b/i.test(part)) return part;
               return carried ? `${part} ${carried}` : part;
             });
@@ -15627,31 +11915,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               text,
               call: planManifestTool(text, route.global) || (route.global === "USGS" ? planTool(text) : null),
             }));
-            // Every part used to need a hand-written tool before any of them
-            // ran, so "click the monitoring location and then click 30 day"
-            // did the first half and stopped - not because the second half
-            // was impossible, but because nobody had written a manifest for
-            // this site. Sequencing worked only where per-site code existed,
-            // which is the one place it is least needed.
-            //
-            // A part with no manifest tool is pursued instead, which is the
-            // same machinery a single instruction gets, multi-step and all.
+            // A part with no manifest tool is pursued like a single instruction.
             if (plans.length > 1) {
               const steps = [];
               let lastSearch = null;
               let lastClauseT = 0;
               for (const { part, text, call } of plans) {
                 let result;
-                // The page's own controls first, as everywhere else. This
-                // path asked the manifest first, so "search station for smith
-                // river" became noaaSearch - which on the page tested reached
-                // for the Layers button - while the generic planner had the
-                // right answer, a fill of the search box, all along. The main
-                // route has preferred the page since the one-list picker
-                // landed; the sequence never did.
-                // Searching first: "search arizona" names no control, so
-                // every path below it looks for one and reports that nothing
-                // matched.
+                // The page's own controls first, then the manifest; a search first.
                 const clauseT = Date.now();
                 if (steps.length) debugLog(`[chain] previous clause took ${Date.now() - (lastClauseT || clauseT)}ms`);
                 lastClauseT = clauseT;
@@ -15668,11 +11939,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                 const own = await pursueGoal(route.global, text).catch(() => null);
                 const ownActed = ((own && own.steps) || [])
                   .filter((st) => !/^(?:opened|closed)$/.test(st.did) && st.ok);
-                // Confirmed, or merely done-but-unverifiable: either way the
-                // page's own control has already acted, and letting the
-                // hand-written tool take a second turn is how a filled search
-                // box was followed by a press of the Layers button. The
-                // manifest only gets a turn when the page offered nothing.
+                // The page's control acted (confirmed or not): the manifest gets no turn.
                 if (own && own.done) {
                   result = { ok: true, verified: { changed: true } };
                 } else if (ownActed.length) {
@@ -15683,43 +11950,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                   if (confirmed) result = { ok: true, verified: { changed: true }, confirmed: confirmed.label };
                 }
                 if (!result && call) {
-                  // A manifest tool call and a planTool result have different
-                  // shapes; both end up at the same executor.
+                  // Both call shapes reach the same executor.
                   result = call.name
                     ? await runVerified(route.global, call)
                     : await invokeOnActiveTab(call.fn, call.args);
-                  // A hand-written tool that fails must not end the sequence.
-                  // "Click layers and then enable flood inundation" stopped
-                  // dead because noaaToggleFloodCategory threw, while the
-                  // same sentence ending in "enable snow depth" - which no
-                  // manifest covers - went through the generic path and
-                  // worked. Having a hand-written tool made the site worse.
-                  //
-                  // And it kept making it worse, because the tool's own
-                  // error became the clause's verdict: a four-step
-                  // instruction died on `pickRadio: no radio group
-                  // "locationGroupButtons"` - a group this manifest recorded
-                  // as live on 2026-09-05 and USGS has since renamed. Site
-                  // knowledge written down by hand goes stale on a schedule
-                  // nobody here controls, and when it does it must be worth
-                  // exactly nothing rather than less than nothing.
-                  //
-                  // So a failed tool is discarded and the clause is judged
-                  // the way a page with no manifest would judge it. The
-                  // page was asked first and had nothing; that, not the
-                  // tool's internals, is what happened.
+                  // A failed hand-written tool does not end the sequence (manifests go stale
+                  // as sites change): it is discarded and the clause judged as on an unmapped
+                  // page.
                   if (result && result.ok === false) result = null;
                 }
                 if (!result) {
                   const chased = own;
                   const ran = ((chased && chased.steps) || [])
                     .filter((st) => !/^(?:opened|closed)$/.test(st.did) && st.ok);
-                  // Three outcomes, not two. A step that ran and was
-                  // confirmed is done; one that ran and could not be
-                  // confirmed is not a failure - "click 30 day" pressed the
-                  // right button on a page whose response this cannot see,
-                  // and calling that failed is as wrong as calling it done.
-                  // Only finding nothing to press is a failure.
+                  // Done, unconfirmed, or failed (nothing found to press).
                   result = chased && chased.done ? { ok: true, verified: { changed: true } }
                     : ran.length ? { ok: true, unconfirmed: true }
                     : { ok: false, error: `nothing on this page matched "${text}"` };
@@ -15738,22 +11982,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                   subtitle: failed
                     ? `stopped: ${String(failed.error || "the first step failed").slice(0, 80)}`
                     : steps.some((st) => st.unconfirmed)
-                      // "Done in order" over two steps neither of which could
-                      // be checked is a claim the run cannot support: the
-                      // precipitation layer was reported done and was not on.
+                      // Says how many steps could not be checked.
                       ? `ran in order - ${steps.filter((st) => st.unconfirmed).length} of `
                         + `${steps.length} could not be checked`
                       : "done in order",
                   stats: [],
-                  // A bare "failed" tells you nothing about what to do next.
-                  // The page's own error usually says exactly what is wrong -
-                  // a button not found, a panel not open.
+                  // The page's own error, not a bare "failed".
                   rows: steps.map((st) => ({
                     name: st.part.slice(0, 44),
-                    // A step left alone because the page was already as asked
-                    // - "open settings" with Settings open - is said so. It
-                    // read "ran, but nothing on the page changed", which is
-                    // both untrue (nothing was pressed) and alarming.
+                    // "already so", not "nothing changed".
                     value: !st.ok ? "failed"
                       : st.already ? "already so"
                       : st.unconfirmed ? "ran"
@@ -15772,36 +12009,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           }
         }
 
-        // Above every form of reading the page, below the hand-written
-        // manifests. A declared tool is the site's own statement of what it
-        // can do; scraping is our reconstruction of it. This block sat below
-        // both the page reader and the data lookups, so a page that declared
-        // its tools was scraped anyway and the rung did nothing.
-        // Once per page, not once per ask. Publishing registers forty-odd
-        // tools through the page bridge, which has an eight second timeout;
-        // doing it again before every question spent that budget on work
-        // already done, and the inventory call behind it was the one that
-        // then came back empty - reported as "could not read this page's
-        // controls" on a page whose controls had been read moments earlier.
+        // Tools the page declared (WebMCP) rank above scraping, below the
+        // hand-written manifests. Published once per page, not per ask.
         publishOnce(sender && sender.tab && sender.tab.id, route.global).catch(() => {});
 
         const mcp = await invokeOnActiveTab("mcpTools", []).catch(() => ({ ok: false }));
 
         // The self-test, before anything that could fail on its own.
 
-
-        // What this page offers for a given instruction, and why one control
-        // won. Every failure so far has been diagnosed from the wording of a
-        // card - which says what was decided and nothing about the page it
-        // was decided on - so each fix was aimed at a guess. This prints the
-        // evidence instead: the words, the candidates with their scores, and
-        // what the runner would actually do.
-        // The data the site fetched for itself. Clicking is one way to reach
-        // what a page knows and the least reliable: every layer, chart and
-        // gauge on these sites is drawn from a JSON call the page already
-        // made, and those calls are captured at document_start whether or
-        // not any control was ever found. Reading them asks nothing of the
-        // DOM, so it works on the pages where the controls defeat us.
+        // "data": the page's captured feeds, read without touching the DOM.
         if (/^\s*(data|feeds?|what did (this|the) (page|site) (fetch|load|request))\b/i.test(wanted)) {
           const [feeds, series] = await Promise.all([
             invokeOnActiveTab("capturedFeeds", []).catch(() => ({ ok: false })),
@@ -15836,21 +12052,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           return;
         }
 
-        // A named point on a map that has no points to click. USGS draws its
-        // national dashboard to a canvas, so there is no marker element for
-        // Salmon River - there is no element at all - and "click salmon river
-        // on the map" could only ever press something else. The map is drawn
-        // from a feed, and that feed is captured: name, coordinates and id
-        // for every gauge on the screen.
-        // Only where the map is named. A bare "where is X" is already
-        // answered by the agency lookup, and answering it from whatever this
-        // page happens to have fetched would be a worse answer dressed up as
-        // a more local one.
+        // A named point on a canvas map, from the feed the map was drawn from. Only
+        // where the map is named.
         const onMap = wanted.match(/^\s*(?:click|open|show|find|go\s+to|select|zoom\s+to|point\s+at)?\s*(.{2,60}?)\s*(?:on|in)\s+(?:the|this)\s+map\s*$/i);
-        // Finding a place, where the page has a box for finding places, is
-        // what that box is for: "find Denver on the map" went to a gauge
-        // called Denver Fed Center on the National Water Dashboard, which
-        // has a "Find a place" box.
+        // Finding a place, where the page has a box for it, uses that box.
         const placeBox = onMap && /^\s*(?:find|go\s+to|zoom\s+to|search\s+for)\b/i.test(wanted)
           && await invokeOnActiveTab("inventory", [{}]).then((r) => ((r.ok && r.result && r.result.controls) || [])
             .some((c) => !c.hidden && /^(?:search|text|)$/i.test(String(c.type || "")) && /^(?:input|searchbox|combobox)$/i.test(String(c.kind || ""))
@@ -15878,16 +12083,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           }
         }
 
-        // "explain X" reports what X matches - a diagnostic, for working out
-        // why a phrase reached the wrong control. It is also how a person
-        // asks to be told what a page is showing, and the diagnostic was
-        // taking those: "explain this data" on a page of river gauges came
-        // back with a checkbox called "Data Not Current" and an offer to
-        // tick it. A debugging verb helping itself to ordinary English,
-        // which is the same fault the settings command had with "use".
-        //
-        // The unambiguous forms keep it. The bare verb goes to the page,
-        // because that is what somebody typing it means.
+        // Debug "why did X / what matches X" explains a phrase's match; a bare
+        // "explain" goes to the page.
         const explainMatch = wanted.match(
           /^\s*(?:why did|what matches|explain\s+match|match)\s+(.+)$/i);
         if (explainMatch) {
@@ -15926,9 +12123,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                 meta: `${c.kind || "?"}${c.type ? ":" + c.type : ""} ${c.selector || ""}`.slice(0, 70),
                 tone: "ok",
               })) : [{ name: "nothing on this page scored above zero", value: "", meta: "", tone: "warn" }],
-              // Verbs are not missing subjects. "Unaccounted for: enable" says
-              // the instruction's own verb went unmatched, which is true of
-              // every instruction and tells nobody anything.
+              // Verbs are not missing subjects.
               note: (() => {
                 const left = ((generic && generic.unmatchedWords) || [])
                   .filter((w) => !verbFamily(w) && !CONTROL_VERB.test(w));
@@ -15940,20 +12135,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           return;
         }
 
-        // Asking about it directly. Without this, the only way to observe
-        // WebMCP on the site you are actually on was to read the service
-        // worker's console - so testing it meant opening a page written to
-        // demonstrate it, which proves nothing about this site.
+        // Asking about WebMCP directly shows what this page declares and publishes.
         if (/\bweb ?mcp\b|\bmodel ?context\b|\b(declared|published) tools\b/i.test(wanted)) {
           const tools = (mcp.ok && mcp.result && mcp.result.tools) || [];
           const mine = tools.filter((t) => t.declaredBy === "extension");
           const theirs = tools.filter((t) => t.declaredBy === "page");
           const unavailable = mcp.ok && mcp.result && !mcp.result.available;
-          // What an agent would be offered here regardless of whether this
-          // browser can register anything. Registration needs an API most
-          // browsers lack; the tools are derived either way, and without
-          // showing them the layer that makes this work on an unmapped site
-          // is invisible - there was no way to check it at all.
+          // What an agent would be offered here, whether or not this browser can
+          // register it.
           const derived = await invokeOnActiveTab("pageTools", [{}]).catch(() => ({ ok: false }));
           const offered = (derived.ok && derived.result && derived.result.tools) || [];
           respond({
@@ -15987,12 +12176,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           });
           return;
         }
-        // Only the page's own tools count here. This extension publishes its
-        // verified controls as WebMCP tools so other agents can use the site,
-        // and those come back indistinguishable from the page's - routing our
-        // own tools back through WebMCP would be a detour through a longer
-        // pipe to the same function, and would hide the hand-written path
-        // behind a layer that adds nothing.
+        // Only the page's own declared tools; ours, published back, would be a
+        // detour to the same functions.
         const pageDeclared = (mcp.ok && mcp.result && mcp.result.tools || [])
           .filter((t) => t.declaredBy === "page");
         if (pageDeclared.length) {
@@ -16016,63 +12201,28 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           }
         }
 
-        // One list, one picker - ahead of everything hand-written. It stands
-        // aside unless it has a clear winner, so the older cascade still
-        // catches what it cannot decide, and nothing that worked stops
-        // working while this earns its place.
+        // One list, one picker, ahead of everything hand-written; it stands aside
+        // unless it has a clear winner.
         if (!forceModel) {
           let one = confidentPick(
             await unifiedTools(route.global, wanted, { acting: commandLike }), wanted);
-          // The browser's back is not a day back: "go back one day" on NOHRSC
-          // left the page for the one before it. Nor is it any "back" at all:
-          // "how far back does the 24 hour view go" and "change the background
-          // to Streets" both left FIRMS for the page before it. Only a request
-          // to go back a page uses it.
+          // The browser's Back only for a request to go back a page ("back one day" and
+          // "how far back" are not).
           if (one && backNotAsked(one.tool.name, wanted)) one = null;
           if (one) {
             if (globalThis.__wcTrace) debugLog(`[one-list] ${one.tool.name} (${one.tool.kind || "?"}) for "${wanted}" acting=${commandLike}`);
             let ran = await runVerified(route.global, { name: one.tool.name, args: one.args });
 
-            // A click that landed and changed nothing is usually a door.
-            // water.noaa.gov names each accordion after its own subject -
-            // "Flood Inundation", "National Snow Analysis" - so the header
-            // outscores every real control and gets pressed as though it
-            // were the layer. Pressing it is not wrong, it is unfinished:
-            // the control is inside, and it does not exist until the panel
-            // is open. The retry below only ever ran when nothing matched at
-            // all, which is exactly the case this is not.
+            // A click that changed nothing is usually a door (an accordion named after
+            // the layer inside it).
             const rr = ran.result || {};
-            // Nothing moved. The general loop knows how to open its way in
-            // and try the next candidate; this path used to re-plan once and
-            // give up, which on a page whose navbar repeats its layer names
-            // means clicking the link and reporting that the page did not
-            // respond. Only adopted when the loop actually finishes the job.
-            // Opening a panel changes the page, so "the page responded" was
-            // true and the goal was untouched: "select flood inundation"
-            // pressed the accordion named after the layer, the panel opened,
-            // and that counted as done while nothing was switched on.
-            // "Enable flood inundation" reached the layer on the same page,
-            // because the hand-written tool failed first and let the loop
-            // run - the phrasing decided whether it worked.
-            //
-            // Asked to switch something on, a click that reports no state of
-            // its own has not shown that anything was switched on. Only the
-            // named control's own before and after can say so, and where
-            // there is none the job is not yet proven done.
-            // Already as asked is not a dead end: nothing was pressed because
-            // nothing needed to be.
-            // And the control's own before and after, where it has one, is
-            // the verdict: a layer that went off -> on is done whatever the
-            // page signature says (see didItMove).
+            // Nothing moved: let the general loop open its way in, adopted only when it
+            // finishes the job. Asked to switch something on, only the control's own
+            // before and after proves it. Already as asked is not a dead end.
             const deadEnd = !rr.already && (typeof rr.itChanged === "boolean" ? !rr.itChanged
               : (!!(ran.verified && ran.verified.changed === false) || stateCommand));
-            // Only where an end state was asked for. "Enable flood inundation"
-            // wants the layer on, so opening a panel and ticking what is
-            // inside is help. "Click 30 day" is one instruction about one
-            // control: if it did nothing, pressing whatever else the page
-            // offers is not help, it is a second action nobody asked for -
-            // and excluding the control just tried is exactly what makes the
-            // loop reach for the next one.
+            // Only where an end state was asked for; "click 30 day" that did nothing is
+            // not a reason to press something else.
             if (deadEnd && stateCommand && commandLike && !forceModel) {
               const chased = await pursueGoal(route.global, wanted,
                 { avoid: [rr.at] }).catch(() => null);
@@ -16089,32 +12239,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               const fresh = await readInventory();
               if (fresh.ok) {
                 forgetPageTools();
-                // Without the door in the list. Derived tools keep their
-                // selector in a closure, so there is nothing to compare call
-                // against call - and re-planning with the header still
-                // present simply picks the header again, since its label is
-                // the phrase that was typed. The label is the handle we have.
+                // Re-planned without the door, identified by its address, else its label.
                 const openedAt = rr.at || "";
                 const openedLabel = String(rr.control || "").trim().toLowerCase();
                 const within = {
                   ...fresh.result,
                   controls: ((fresh.result && fresh.result.controls) || [])
-                    // By selector where we have one. Excluding by label
-                    // deleted the very control being looked for, because the
-                    // panel and the layer inside it share a name.
+                    // By selector where there is one: the panel and the layer share a name.
                     .filter((c) => (openedAt
                       ? c.selector !== openedAt
                       : String(c.label || "").trim().toLowerCase() !== openedLabel)),
                 };
                 const inside = planGenericTool(wantedOnly, within);
                 const first = inside && inside.calls && inside.calls[0];
-                // Only ever a switch, never another click. This retry exists
-                // because pressing a panel open is not finishing the job, and
-                // what finishes it is a checkbox, radio or dropdown. Letting
-                // it pick a second click instead would mean any button that
-                // happens to sit in a row with a checkbox - and does nothing
-                // measurable, which is most buttons - quietly sets off
-                // something else somewhere on the page.
+                // The retry may only be a switch (checkbox, radio, dropdown), never another
+                // click.
                 const next = first && /^page(Check|PickRadio|SelectOption)$/.test(first.name)
                   ? first : null;
                 if (next) {
@@ -16134,14 +12273,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                 runnerUp: one.runnerUp,
                 display: inner || {
                   title: friendlyToolName(one.tool.name),
-                  // Every path that acts has to say whether the page moved.
-                  // This one reported the tool's own description and stopped,
-                  // so "click flood inundation" read as a success whether the
-                  // checkbox ticked or not.
-                  // The control's own state where there is one. "The page
-                  // responded" was true while the wrong layer switched on;
-                  // only the named control can say whether it was the one
-                  // that moved.
+                  // The card says whether the named control moved, by its own state.
                   subtitle: (() => {
                     const r = ran.result || {};
                     if (r.wrongOne) {
@@ -16150,10 +12282,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                     if (r.already) return `${r.control} was already ${r.now} - nothing to change`;
                     if (typeof r.itChanged === "boolean") {
                       if (r.itChanged) return `${r.control}: ${r.was} \u2192 ${r.now}`;
-                      // A click that landed and changed nothing is not the
-                      // same as a box already in the state you asked for.
-                      // Saying "nothing to change" to someone who asked to
-                      // turn it on reports the failure as a success.
+                      // A click that did not take is not "already so".
                       return r.how === "click"
                         ? `${r.control}: clicked, but it is still ${r.now} - the click did not take`
                         : `${r.control} was already ${r.now} - nothing to change`;
@@ -16178,23 +12307,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
 
         const wants = commandLike || forceModel ? [] : pageValueWants(wantedOnly);
-        // An aggregate is a reason to read the page even when the thing being
-        // aggregated is a word this vocabulary has never met. "Total
-        // reservoir storage" on a page with a column called "Reservoir
-        // Storage (acre-ft)" found no known concept, skipped the page
-        // entirely, and ended up clicking two navigation links - a question
-        // answered by navigating away from the answer.
+        // An aggregate is a reason to read the page even for a word the vocabulary
+        // does not know ("total reservoir storage").
         const wantsAgg = commandLike || forceModel ? null : aggregateWanted(wantedOnly);
-        // Needed by the page read and again by the walk that follows links,
-        // so it lives above both rather than inside the first.
+        // Shared by the page read and the link walk below.
         const askedPlace = dataCall && dataCall.args
           ? (dataCall.args.place || dataCall.args.nameContains || null)
           : (extractPlaceHint(wanted, {}) || null);
 
-        // The vocabulary draws a blank far more often than the page does.
-        // Before giving up on reading, match the question's own words
-        // against the page's own column names - no vocabulary required,
-        // which is what a site nobody has seen needs.
+        // Before giving up on reading, match the question's words against the page's
+        // own column names.
         if (!commandLike && !forceModel && !pageValueWants(wantedOnly).length) {
           const read = await invokeOnActiveTab("readPage", []).catch(() => ({ ok: false }));
           const hits = read.ok ? findByOwnWords(read.result, wanted, askedPlace) : null;
@@ -16221,21 +12343,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
           const read = await invokeOnActiveTab("readPage", []).catch(() => ({ ok: false }));
           if (read.ok) {
-            // A calculation comes first: picking one cell out of a row that
-            // was asked about as a whole answers a different question, and
-            // the single-value path below cannot tell that it has done so.
+            // A calculation first.
             const agg = wantsAgg;
-            // With no known concept to match on, the page's own wording is
-            // the only guide: the words left after the aggregate verb are
-            // matched against the labels the page uses.
+            // Without a known concept, the words after the aggregate verb are matched
+            // against the page's labels.
             const subjectWords = agg && !wants.length
               ? meaningfulWords(wanted).filter((word) => !AGGREGATE_WORDS.has(word))
               : [];
-            // The same typo tolerance everything else here has. A plain
-            // substring test meant "total resevoir storage" - the way it was
-            // actually typed - matched no column, while the correctly spelled
-            // version worked. Fixing only what I typed myself is how a fix
-            // passes its own test and fails the person who reported it.
+            // With typo tolerance.
             const match = subjectWords.length
               ? (label) => subjectWords.every((word) => wordMatchesText(word, label))
               : null;
@@ -16248,12 +12363,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               });
               return;
             }
-            // "high:tuesday" carries the day, which decides the column.
-            // The day was only read off the data call, and a question about
-            // the table in front of you names no place, so there is no data
-            // call and the day was thrown away. "Max temp on saturday" then
-            // fell back to today's column and answered for Friday - the
-            // right row, the wrong day, stated with complete confidence.
+            // The day from "high:tuesday" decides the column even without a data call.
             const askedDay = (dataCall && dataCall.args && typeof dataCall.args.when === "string"
               && dataCall.args.when.includes(":")
               ? dataCall.args.when.split(":")[1]
@@ -16266,9 +12376,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                   title: (read.result.title || "This page").slice(0, 70),
                   subtitle: `read from the page you're on · ${wants.join(" + ")}`,
                   stats: [],
-                  // A table hit already carries its own value; an inline
-                  // run ("High: 83 °F") is all one string, so it reads as
-                  // the label with nothing to put beside it.
+                  // A table hit carries its value; an inline run is one string.
                   rows: hits.map((h) => (h.fromTable
                     ? { name: String(h.label).split(" · ")[0].slice(0, 40), value: String(h.value).slice(0, 20),
                         meta: String(h.label).split(" · ").slice(1).join(" · ").replace(/:.*$/, "") }
@@ -16283,11 +12391,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             }
           }
         }
-        // The site gets a turn before a national API does. Driving the page
-        // in front of you is the point of this extension; answering from an
-        // agency is the bonus. "Smith river discharge" on a California water
-        // portal was answered with nine rivers in nine states, when the site
-        // being looked at had the one that was meant, two links away.
+        // The site gets a turn before a national API: follow its links to the answer.
         if ((wants.length || wantsAgg) && !commandLike) {
           const followed = await followToAnswer(wanted, {
             wants, agg: wantsAgg, place: askedPlace,
@@ -16315,11 +12419,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           }
         }
 
-        // The page's own downloads, before anybody else's. A chart is a
-        // picture of a series the site already fetched; asked for humidity
-        // on a page plotting humidity, this answered from a station eleven
-        // miles away, because readPage sees tables and text and a canvas is
-        // neither. The numbers were already in the browser.
+        // The page's own downloaded data before anyone else's.
         if (!commandLike && !forceModel && (wants.length || wantsAgg)) {
           const feeds = await invokeOnActiveTab("capturedSeries", [{}]).catch(() => ({ ok: false }));
           const series = (feeds.ok && feeds.result && feeds.result.series) || [];
@@ -16331,8 +12431,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               const value = stat === "mean" ? named.mean : stat === "max" ? named.max
                 : stat === "min" ? named.min : stat === "sum" ? named.values.reduce((a, b) => a + b, 0)
                 : stat === "count" ? named.count : named.last;
-              // With its unit and its moment. "2.91" answered "what was the
-              // highest reading" and could not say in what, or when.
+              // With its unit and time.
               const u = named.unit ? ` ${named.unit}` : "";
               const when = stat === "max" ? named.maxAt : stat === "min" ? named.minAt
                 : stat === null ? named.lastAt : null;
@@ -16360,10 +12459,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
 
         if (dataCall && !commandLike) {
-          // A site that says which state it is about should be believed,
-          // when the question did not say. Narrowing only, and said out
-          // loud, because a hint that quietly answers about the wrong place
-          // is worse than no hint.
+          // A state the site states about itself narrows the lookup when the question
+          // did not name one, and is said.
           let usedHint = null;
           const call = { ...dataCall, args: { ...dataCall.args } };
           if (!call.args.state) {
@@ -16377,8 +12474,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             }
           }
           let result = await executeToolCall(route.global, call);
-          // If the hint found nothing, it was the wrong guess - ask again
-          // without it rather than report an empty answer.
+          // If the hint found nothing, ask again without it.
           if (usedHint && result.result && result.result.found === 0) {
             result = await executeToolCall(route.global, dataCall);
             usedHint = null;
@@ -16391,28 +12487,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           return;
         }
 
-        // The keyword rules are the baseline, not the main path. They lead
-        // only where a comparison was asked for with "baseline:", or where
-        // the model could not plan at all - no WebGPU, still loading, not
-        // answering - because a tool that does nothing is worse than a tool
-        // that falls back to rules. Where the model was available and got
-        // nowhere, what it falls back to is the page's own controls: the
-        // rules are the thing whose generality is being measured, so they
-        // cannot also be the thing that answers. Both of the wrong answers
-        // reported on 2026-09-22 - selectState on a page that had no such
-        // function, and HUC-06 selected in answer to a request for HUC-08 -
-        // came from rules running ahead of the page's own controls.
+        // The keyword rules are the baseline: they lead only under "baseline:" or
+        // when the model could not plan at all. When the model was available and got
+        // nowhere, the page's own controls answer instead.
         const rulesLead = forceBaseline || !!modelSkipped;
         if (route.global === "USGS" && rulesLead) {
           const fast = forceModel ? null : planTool(wantedOnly);
           if (fast) {
             const result = await invokeOnActiveTab(fast.fn, fast.args);
-            // A rule that fired and then failed is not an answer. It was the
-            // last word - "select alaska" reported "waitFor: timed out after
-            // 8000ms" and stopped there - while the control the instruction
-            // named may well have been sitting on the page for the paths
-            // below to find. A guess that does not work falls through; only
-            // one that works answers.
+            // A rule that fired and failed is not an answer: fall through.
             if (result && result.ok !== false && !result.error) {
               respond({ ...result, plannedBy: "fast-path", plannedCall: fast });
               return;
@@ -16422,27 +12505,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           }
         }
 
-        // Then the route's own verified tools. This is what makes SITE, NOAA
-        // and FCP usable at all without the model - 46 tools that previously
-        // only it could reach. A hand-written manifest beats GENERIC's
-        // selector guessing below, having been checked against the real site.
+        // Then the route's verified tools, preferred over GENERIC's guessing.
         let manifestCall = forceModel ? null : planManifestTool(wantedOnly, route.global);
         let cameFromPage = false;
         if (manifestCall) {
-          // A hand-written tool is preferred above for having been checked
-          // against the real site - but only while it is actually the thing
-          // being asked for. When the page's own control names more of the
-          // request than the manifest tool does, the page wins. This has to
-          // be settled before either one runs: running the loser is precisely
-          // what switched on the wrong layer and then reported success.
+          // Unless the page's own control names more of the request; settled before
+          // either runs.
           const askWords = meaningfulWords(wanted);
           const pageOwn = confidentPick(
             await unifiedTools(route.global, wanted, { acting: true }), wanted);
-          // Where the rules are not leading, a confident page-derived pick
-          // wins outright rather than having to out-name the rule. Where
-          // they are - baseline, or no model available - the old comparison
-          // stands, so the baseline behaves as it always did and is still
-          // worth measuring against.
+          // With the rules not leading, a confident page-derived pick wins outright.
           const pageWins = pageOwn && pageOwn.tool.name !== manifestCall.name
             && (!rulesLead
               || namedCoverage(`${pageOwn.tool.name} ${pageOwn.tool.label || ""}`, askWords)
@@ -16452,17 +12524,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             cameFromPage = true;
           }
         }
-        // Nor here: "go back one day" is a step on the page, and "how far back"
-        // is not a page at all.
+        // Not the browser's back for "back one day" or "how far back".
         if (manifestCall && backNotAsked(manifestCall.name, wanted)) manifestCall = null;
-        // Nor a read for a command: "road" is a letter from "read", and "turn
-        // on the road" read the page before pressing anything.
+        // Not a read for a command.
         if (manifestCall && isCommand(wanted) && /^page(?:Read|List)/.test(manifestCall.name)
             && !/\b(read|list|tell|say|says|summar\w+)\b/i.test(wanted)) manifestCall = null;
         if (manifestCall) {
-          // An action that cannot simply be undone is worth a question first.
-          // Verification makes most things reversible; a download that has
-          // started and a page that has navigated away are not among them.
+          // An action that cannot be undone (a download, a navigation) asks first.
           const def = findToolDef(route.global, manifestCall.name);
           if (def && def.destructive && !msg.confirmed) {
             respond({
@@ -16482,30 +12550,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           let result = await runVerified(route.global, manifestCall);
           let usedInstead = null;
 
-          // A verified tool that changed nothing is not a success, and the
-          // page usually has another way. "Enable flood inundation" picked
-          // noaaToggleFloodCategory - a hand-written tool, preferred because
-          // it was verified against the real site - which ran, changed
-          // nothing, and reported done. The derived toggleFloodInundation
-          // would have worked, because it opens the Layers panel first.
-          //
-          // So: if the chosen tool moved nothing, try what the page itself
-          // offers before claiming anything.
-          // Not only when it is known to have changed nothing: an action
-          // that could not be checked is equally unproven, and "ran - could
-          // not check whether the page changed" is not a result worth
-          // stopping on when the page offers another way.
-          // A tool that threw is the clearest case of all, and it was the
-          // one this did not cover. noaaToggleFloodCategory threw
-          // `"inundation" not found`, the error travelled all the way to the
-          // panel inside the payload, and the card said "ran - could not
-          // check whether the page changed". It did not run. An outright
-          // failure reported as an unverifiable success is worse than either.
-          // A show/hide request that ran is not pressed again. PRISM's "Hide
-          // text" hid the text and renamed itself "Show text"; the page's
-          // signature did not count a paragraph going, so the press looked
-          // like a failure, and the fallback pressed the link again and put
-          // the text back. A second press of a toggle undoes the first.
+          // A verified tool that changed nothing, could not be checked, or threw is not
+          // a success: try what the page offers. Except a show/hide request that ran,
+          // since a second press of a toggle undoes it.
           const togglesState = result.ok !== false && /^\s*(?:please\s+)?(?:hide|show|open|close|expand|collapse|reveal|unhide|shut)\b/i.test(wanted)
             && splitIntoSteps(wanted).length === 1;
           if (!togglesState && (result.ok === false || !result.verified || result.verified.changed === false)) {
@@ -16520,13 +12567,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             }
           }
 
-          // Still nothing. The hand-written tool is a single step by
-          // construction - it looks for a checkbox that is not in the
-          // document yet - and one more single step will not find it either.
-          // The page's own control is three levels down, which is what the
-          // loop is for. This path never reached it: it was wired into the
-          // one-list route and the nothing-matched fallback, and a manifest
-          // route that failed simply reported its failure.
+          // Still nothing: the loop that goes several levels down.
           let chased = null;
           if (!togglesState && (result.ok === false || !result.verified || result.verified.changed === false)
               && !usedInstead && commandLike && !forceModel) {
@@ -16542,28 +12583,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           }
 
           const note = describeVerification(result.verified, manifestCall);
-          // Anything the tool could not account for is said out loud - a
-          // dropped word is how an action ends up answering a different
-          // question than the one asked.
+          // Words the tool did not account for are said.
           const ignored = manifestCall.unmatchedWords;
-          // A tool that is not on this page cannot be the answer. A rule
-          // planned selectState, which lives on the USGS manifest, while
-          // this page had the GENERIC bundle loaded - so the bridge looked
-          // for it on every manifest it had and said "not a function". That
-          // error went to the panel as the result, and "select alaska",
-          // which worked before any of this, stopped working - while the
-          // dropdown it named sat on the page for the paths below to find.
-          // Which manifest gets planned for and which bundle is actually
-          // injected can disagree, and when they do this is where it shows.
-          // Not where the attempt learned something anyway: opening a panel
-          // and finding the site had put nothing in it is a real answer
-          // about the page, and better than anything below would say.
-          // A hand-written rule that could not run, or that waited for
-          // something this page never showed it, is not an answer. "select
-          // alaska" reported "waitFor: timed out after 8000ms" as the result
-          // while a dropdown called Select a state sat on the page - and the
-          // rules are the baseline now, so one of them failing is a reason
-          // to let the page's own controls try, not a verdict.
+          // A tool missing from this page's bundle, or a rule that timed out waiting,
+          // is not an answer; let the page's controls try. Unless the attempt found an
+          // empty panel, which is a real answer.
           const missingHere = result.ok === false
             && /is not a function on any manifest|waitFor: timed out/.test(String(result.error || ""))
             && !(chased && chased.emptyPanel);
@@ -16578,20 +12602,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               title: chased && chased.emptyPanel
                 ? String(chased.emptyPanel).slice(0, 60)
                 : friendlyToolName(usedInstead || manifestCall.name),
-              // A substitution has to be stated, but never at the cost of
-              // the verification result - saying "went there by searching"
-              // while hiding that nothing moved is worse than either alone.
+              // A substitution is stated, alongside the verification result.
               subtitle: [
                 usedInstead ? `${friendlyToolName(manifestCall.name)} changed nothing, so this page's own control was used`
                   : manifestCall.movedTo ? `moved the map to ${manifestCall.movedTo}`
                   : manifestCall.insteadOf ? `searched instead of ${manifestCall.insteadOf}` : null,
-                // Never "done" as a fallback. That was the most confident
-                // wording available standing in for the least information -
-                // no verification at all reads exactly like a success.
-                // The control's own before/after wherever the runner
-                // reports it. "Ran - could not check whether the page
-                // changed" was the honest answer to the wrong question:
-                // what matters is whether *this* control moved.
+                // Never "done" as a fallback: the control's own before and after where the
+                // runner reports it.
                 (() => {
                   const r = (result && result.result) || {};
                   if (r.wrongOne) {
@@ -16603,16 +12620,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                       ? `${r.control}: clicked, but it is still ${r.now} - the click did not take`
                       : `${r.control} was already ${r.now} - nothing to change`;
                   }
-                  // It did not run. The error was in the payload the whole
-                  // time - `"inundation" not found` - while the card said
-                  // "ran - could not check whether the page changed". The
-                  // one thing that was certain got reported as the one thing
-                  // that was unknown.
-                  // What the page did beats what a hand-written tool said
-                  // about it. "Flood Inundation" opens on water.noaa.gov and
-                  // holds nothing until the site fills it, and reporting
-                  // that as toggleFloodCategory not finding "inundation"
-                  // describes our own tooling rather than the page.
+                  // It did not run: say so. An empty panel is described as the page, not as
+                  // our tooling's error.
                   if (chased && chased.emptyPanel) {
                     return `opened "${chased.emptyPanel}" and it is empty - this page has not `
                       + `put any controls in it yet`;
@@ -16627,10 +12636,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                 ignored ? `ignored: ${ignored.join(", ")}` : null,
               ].filter(Boolean).join(" · "),
               stats: chased ? [{ label: "steps tried", value: String(chased.steps.length) }] : [],
-              // What the loop tried, when it tried and failed. Reporting only
-              // the hand-written tool's error threw away the entire attempt -
-              // four rounds of reports came back saying nothing but "it did
-              // not work", because the card had nothing else to say.
+              // What the loop tried.
               rows: (chased && chased.steps.length ? chased.steps.map((st) => ({
                 name: String(st.label || st.did).slice(0, 50),
                 value: st.did === "opened"
@@ -16656,20 +12662,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           }
         }
 
-        // Any site, no model: match the instruction against the page's own
-        // controls. This is the only fast path an unmapped page has, and
-        // without it every instruction there fell to the slow tier.
-        // "What does this page say" is a different request from "click
-        // something on it", and the control matcher would only ever find a
-        // button whose label happened to share a word.
-        // "Explain" belongs here with "summarise".
-        //
-        // Measured, same page, same broken model: "summarize this page" came
-        // back with the river, the gauge and its figures, and "explain this
-        // data" came back with nothing. One word apart, asking the same
-        // thing, and only one of them fell back to reading the page. Where
-        // the model cannot answer, the page's own numbers are not an
-        // interpretation but they are not nothing either.
+        // Any site, no model: match against the page's own controls. "What does this
+        // page say", "summarise" and "explain" read the page.
         if (/\bread\b.*\b(page|this|site)\b|\bwhat('?s| is| does)\b.*\b(page|shown|displayed|say)\b|\bon (this|the) (page|screen)\b|\bsummari[sz]e\b|^\s*(?:please\s+)?explain\b.*\b(page|data|this|chart|graph|table|it)\b/i.test(wanted)) {
           const read = await invokeOnActiveTab("readPage", []).catch(() => ({ ok: false }));
           if (read.ok) {
@@ -16686,9 +12680,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               d.chart && d.chart.svgCharts.length ? `${d.chart.svgCharts.length} SVG chart${d.chart.svgCharts.length === 1 ? "" : "s"}` : null,
               d.chart && d.chart.canvasCount ? `${d.chart.canvasCount} canvas (unreadable)` : null,
             ].filter(Boolean);
-            // Nothing readable and a canvas present means the data is
-            // pixels - but the page fetched it before drawing, so the
-            // captured feeds are the real answer rather than a shrug.
+            // A canvas with nothing readable: the captured feeds are the answer.
             let feeds = null;
             if (!rows.length && d.chart && d.chart.canvasCount) {
               const cap = await invokeOnActiveTab("capturedFeeds", []).catch(() => ({ ok: false }));
@@ -16720,38 +12712,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           }
         }
 
-        // A page that declares its own WebMCP tools has said what it can do,
-        // in its own words, with real schemas. Everything below this line is
-        // a reconstruction from markup - so when the page has stated the
-        // answer, the guessing never runs.
-        // Every route now carries GENERIC alongside its named manifest, so
-        // page controls can be matched anywhere - including the ones a
-        // hand-written manifest never covered.
-        // Keep the reason. This catch threw the error away, so the failure
-        // card said "could not read this page's controls" and stopped there -
-        // and the fix that was supposed to append the reason had nothing to
-        // append. On a page whose controls the badge had just counted, that
-        // message reads as nonsense with no way to act on it.
-        // Hidden included: a control behind a closed panel is usable now, so
-        // it should be plannable and, failing that, at least mentionable.
-        // The failure card could not name what was in the Layers panel
-        // because the inventory it was given had never looked inside it.
+        // A page that declares WebMCP tools has said what it can do; otherwise the
+        // page's controls (GENERIC is on every route), hidden ones included. The
+        // error reason is kept for the failure card.
         const inv = await invokeOnActiveTab("inventory", [{ includeHidden: true }])
           .catch((err) => ({ ok: false, error: String((err && err.message) || err) }));
         if (inv.ok) {
           const guess = forceModel ? null : planGenericTool(wantedOnly, inv.result);
 
-          // A question must not press anything, and must not offer to
-          // either. "How full is lake conroe" produced a menu of two
-          // controls - a link called Lake Evaporation/Rainfall and a row
-          // called Conroe - both of which did nothing when pressed, because
-          // a table row is not a button.
-          //
-          // A menu of guesses that change the page is not an answer to a
-          // question. If the page cannot answer, say so; the failure card
-          // already lists what is here and what was understood, which is
-          // more use than two things to try at random.
-          // Before giving up on a question: the page's own labels.
+          // A question never presses or offers to press; the page's own labels are
+          // tried before giving up.
           if (!commandLike) {
             // A list the question is about answers it, model or no model.
             const { direct } = listChoicesFor(wanted, (inv.result && inv.result.controls) || []);
@@ -16788,9 +12758,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           }
 
           if (guess && guess.calls) {
-            // Run them in order and stop at the first failure - a later step
-            // usually depends on an earlier one having opened or switched
-            // something, so continuing past a failure just piles on damage.
+            // Steps run in order, stopping at the first failure.
             const steps = [];
             for (const call of guess.calls) {
               const result = await runVerified(route.global, call);
@@ -16799,11 +12767,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                 stateChanged: own.itChanged === true || own.already === true
                   || /^page(Check|PickRadio|SelectOption|Fill)$/.test(call.name),
                 call, ok: result.ok !== false, result: result.result, error: result.error,
-                // A step that ran without changing anything is reported, not
-                // hidden: in a sequence it usually means a later step is
-                // about to act on a state that was never reached.
-                // The control's own word first: a layer that turned blue
-                // changed whatever the page signature says.
+                // A step that changed nothing is reported; the control's own state first.
                 changed: own.already ? false : couldCheck(result) ? didItMove(result) : undefined,
                 already: own.already ? "already " + (own.now || "so") : undefined,
               });
@@ -16811,12 +12775,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             }
             const failed = steps.find((st) => !st.ok);
 
-            // The fourth path to need this, and the last. Asked to switch
-            // something on, a run that never saw a control's own state go
-            // from one thing to another has not shown it happened - and on
-            // this page that meant pressing the accordion named after the
-            // layer and reporting the job done. The loop finishes what a
-            // single pass started; only its proven result is taken.
+            // Asked to switch something on with no state change seen: the loop finishes
+            // it, and only its proven result is taken.
             const provedState = steps.some((st) => st.ok && st.stateChanged);
             if (!failed && !provedState && stateCommand && commandLike && !forceModel) {
               const chased = await pursueGoal(route.global, wanted,
@@ -16830,11 +12790,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                 return;
               }
             }
-            // Counted by what changed, not by what was pressed. "Show only the
-            // lower basin" reported "Applied 3 controls" over three rows that
-            // each read "no change" - a submit after the dropdown and a second
-            // dropdown named on one shared word - so the headline claimed the
-            // opposite of the rows under it.
+            // Counted by what changed, not what was pressed.
             const did = steps.filter((st) => st.ok && st.changed !== false).length;
             const settled = steps.filter((st) => st.ok && st.already).length;
             // The verb is not a word the page failed to match.
@@ -16871,25 +12827,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             return;
           }
           if (guess && guess.ambiguous) {
-            // Two controls sharing a name are not always a real choice. NWPS
-            // carries "Flood Inundation Mapping" in its navbar and again as
-            // the layer itself, so the page looks ambiguous while only one
-            // of the two does anything - and asking which was meant puts the
-            // work back on the person who already said what they wanted.
-            //
-            // Acting and checking settles it better than guessing: the loop
-            // tries, verifies, and moves on when nothing happened. Only its
-            // finished result is taken; anything less and the question is
-            // still the honest answer.
-            //
-            // This was the last thing standing between the generic path and
-            // the hand-written one. With the site code removed, "enable
-            // flood inundation" stopped here - and the loop, called directly
-            // on the same page, reached the layer. The success was borrowed
-            // from a prebuilt tool failing in the right way.
-            // What the search pressed and did not undo, said on the card that
-            // follows: "open public transit" opened Public Services and then
-            // asked which one was meant, as though nothing had happened.
+            // Two controls sharing a name are not always a real choice (a navbar link
+            // and the layer itself): the loop tries, verifies and moves on, and only its
+            // finished result is taken. What the search pressed and left is said on the
+            // next card.
             let pressedLooking = [];
             if (commandLike && !forceModel) {
               const chased = await pursueGoal(route.global, wanted).catch(() => null);
@@ -16907,12 +12848,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                 return;
               }
             }
-            // A question is not a choice of buttons. "Explain this data"
-            // came back as "Which one did you mean?" with five links to
-            // press, one of them a map control and one a provisional-data
-            // notice. Nothing in that list answers the question, and
-            // offering it is the control matcher answering something that
-            // was never addressed to it.
+            // A question is not a choice of buttons.
             if (ASKING_TO_READ.test(wanted)) {
               respond({
                 ok: false,
@@ -16938,8 +12874,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                 subtitle: `${guess.ambiguous.length} controls match - pick one`,
                 stats: [], rows: [],
                 note: pressedLooking.length ? `while looking it pressed ${pressedLooking.map((l) => `"${String(l).slice(0, 40)}"`).join(", ")}, which is still open` : undefined,
-                // Buttons rather than rows: a selector is unreadable, and a
-                // question with no way to answer it is barely a question.
+                // Choices as buttons.
                 choices: guess.ambiguous.map((c) => ({
                   label: c.label || "(unlabelled)",
                   hint: c.kind || "",
@@ -16952,14 +12887,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           }
         }
 
-        // A command that matched no control, but asked about something these
-        // sources know: better to answer than to fail. "show the discharge in
-        // Idaho" on a page with no such control is still a fair question.
-        // Unless the page has a control of that very name behind a shut
-        // section: "turn on the stream gauges" on City-FIDAP is the Stream
-        // Gauges layer under Weather & Environment, and it was answered with
-        // a USGS search for a gauge called "stream gauges". The way to it is
-        // left open, and the pursuit below presses it.
+        // A command that matched no control but asks about something the agencies
+        // know is answered, unless a control of that name sits behind a shut section.
         const behind = commandLike && dataCall && !forceModel
           ? await (async () => {
             const subject = meaningfulWords(wantedOnly).filter((w) => w.length > 2 && !verbFamily(w) && !CONTROL_VERB.test(w)
@@ -16996,8 +12925,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
 
         if (forceModel && !(await isLocalModelEnabled())) {
-          // Asked for the model by name, so say the model is off rather than
-          // reporting that nothing matched - nothing was tried.
+          // "model:" with the model off says so.
           respond({
             ok: false,
             error: 'The local model is off. Turn on "local model" in Debug tools, wait for it to finish loading, then ask again.',
@@ -17012,28 +12940,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           return;
         }
 
-        // A key is an upgrade, never a requirement. Nothing above this line
-        // needs one, and nothing ever will: the extension has to work the
-        // moment it is installed, on any machine, with no account and no
-        // setup. But once everything keyless has genuinely failed, a capable
-        // model is the difference between an answer and a shrug - and the
-        // bugs that reach this point are interpretation problems, which is
-        // exactly what such a model is good at.
-        //
-        // It was reachable only from Debug tools, so in practice it never
-        // ran: the one model in here able to judge was sitting behind a
-        // button nobody presses.
-
-        // Nothing single-step matched. Before the one-door-then-act fallback
-        // below, try the general form: pursue the goal for as many steps as
-        // it takes. That block only ever opens one thing and then acts, which
-        // reaches two levels; water.noaa.gov puts its layers three down -
-        // press Layers, expand the accordion named after the layer, tick the
-        // box inside - and no amount of one-door retrying arrives there.
-        //
-        // Only where the loop actually finished the job. A partial run is
-        // left to the paths below rather than reported as progress, because
-        // "I pressed two things and got nowhere" is not an answer.
+        // Nothing single-step matched: pursue the goal for as many steps as it
+        // takes (layers can sit three levels down). Only a finished run is reported.
         if (commandLike && !forceModel) {
           const chased = await pursueGoal(route.global, wanted).catch(() => null);
           if (chased && chased.done) {
@@ -17067,27 +12975,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           }
         }
 
-        // Nothing on the page matched. Before saying so, open the things
-        // that look like they open something and look again.
-        //
-        // A panel built with {#if open} does not exist until it is pressed -
-        // Svelte, React and the rest remove it from the document - so its
-        // contents were never in any inventory, at any visibility. That is
-        // why "enable snow water equivalent" matched five nav links on the
-        // word "water": the control it named had not been rendered yet.
-        // A hand-written noaaOpenLayers existed for exactly this, and this is
-        // the general form of it.
+        // Nothing matched: open what looks like it opens something and look again,
+        // since a panel built with {#if open} does not exist until pressed.
         if (!commandLike || forceModel) { /* only for instructions */ } else {
           const found = await invokeOnActiveTab("disclosures", [{ match: wanted }])
             .catch(() => ({ ok: false }));
-          // Named for what was asked, or named for holding controls. Not
-          // merely collapsed: this opened the first three collapsed things
-          // on the page, and on waterdata.usgs.gov those were the "Here's
-          // how you know" government banner, "WDFN tools and data" and
-          // "Related links" - pressed in pursuit of "the tidal predictions
-          // calibrator", which does not exist. The rule the page bundle
-          // already states, applied: a door is worth opening if it is named
-          // for the request or for holding controls, and not otherwise.
+          // Only doors named for the request or for holding controls.
           const candidates = ((found.ok && found.result && found.result.disclosures) || [])
             .filter((d) => (d.related || d.generic) && !doorsOpenedThisAsk.has(d.selector));
           for (const d of candidates.slice(0, 3)) {
@@ -17128,10 +13021,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
 
         if (!(await isLocalModelEnabled())) {
-          // Everything cheap has genuinely been tried by this point: data
-          // tools, the route's own keyword path, and a scored scan of every
-          // control on the page. Report what was understood and what was
-          // searched rather than a bare failure.
+          // Everything cheap was tried: report what was understood and searched.
           const why = explainFailure(msg.instruction || "", route, inv, { modelOff: true });
           why.hint = "name a measurement and a place (\"gage height in Wyoming\"), or use a control's own wording from the list above"
 
@@ -17139,16 +13029,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           return;
         }
 
-        // A document that is not up answers with nothing, and reading .ready
-        // off nothing threw - which the panel then showed as "That did not
-        // work: Cannot read properties of undefined". The same shared helper
-        // the rest of this file uses handles the absent case.
+        // modelStatus handles a missing document.
         const status = await modelStatus({ maxAgeMs: 0 });
-        // A page that could not be read says so, whatever the model is doing.
-        // With the model on by default this branch started answering first,
-        // and "the local model is not answering yet" replaced "timed out
-        // waiting for the page bundle to reply" - trading the one reason that
-        // says what to do for one that does not.
+        // An unreadable page says so, whatever the model is doing.
         const pageUnreadable = inv && inv.ok === false;
         if (pageUnreadable) {
           respond(explainFailure(wanted, route, inv, { modelOff: true }));
@@ -17167,26 +13050,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           return;
         }
 
-        // The page's own tools, ranked - not the static selector primitives.
-        // This wiring existed but only in the debug handler, so the path
-        // anyone actually reaches was still offering the model
-        // pageClick{selector} and a wall of CSS.
-        // Routing, not answering. The model's whole job is to name one tool,
-        // so the prompt should contain the tools and almost nothing else.
-        //
-        // It was being sent 3,136 tokens for that decision - 2,071 of them
-        // the old context block: an env-vocab synonym table and forty rows of
-        // inventory prose, both written when the model had to read CSS and
-        // build a selector. The tools describe the page now, so the context
-        // restates what the tool list already says, and prefill on a small
-        // model is where the time goes.
-        // The model has already had its turn. This is the older path - name
-        // one tool from a shortlist - and it predates the agent loop that is
-        // now the model's route onto a page. Running both meant one request
-        // bought two model decisions at forty-odd seconds each, and the
-        // second one's verdict ("none of this page's tools fit that")
-        // overwrote what the first had actually said. One request, one
-        // planner.
+        // The model has had its turn through the agent loop; one request, one planner.
         if (modelTried) {
           respond({
             ok: false, plannedBy: "model",
@@ -17204,12 +13068,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const known = await agentTools(route.global, wanted, { max: 12 });
         // Kept only where there are no page tools to describe it.
         const context = known.page.length ? null : await buildContext(route.global);
-        // The model picks; it does not write. Asking it to generate a tool
-        // name and every argument spends around thirty decode tokens on a
-        // decision worth about four bits, and decode is most of the wait.
-        // A numbered list costs one token, and the arguments are then filled
-        // by argsForTool - the same code that fills them on every other path,
-        // which cannot invent a value the page does not offer.
+        // The model picks from a numbered list (one token); argsForTool fills the
+        // arguments and cannot invent values.
         const shortlist = known.all.map((t) => ({
           name: t.name,
           gist: String(t.description || "").split(/[.\u2013-]/)[0].trim().slice(0, 60),
@@ -17219,10 +13079,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           instruction: wanted, tools: shortlist,
         });
 
-        // What the deterministic path would have chosen, for comparison. The
-        // shortlist is already ranked by it, so its answer is entry one -
-        // free to report, and the only way to tell a model that helped from
-        // one that just cost three seconds.
+        // The scorer's pick, for comparison (entry one of the shortlist).
         const scorerPick = known.all[0] ? known.all[0].name : null;
 
         let plan = null;
@@ -17235,18 +13092,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           // The model said none of them fit, which is an answer.
           plan = { ok: true, toolCall: null, text: "none of this page's tools fit that" };
         } else {
-          // Picking failed outright - fall back to the older path, which can
-          // still answer where a bare number could not.
+          // Picking failed: the older JSON path.
           plan = await chrome.runtime.sendMessage({
             target: "offscreen", type: "llmPlanJson",
             instruction: wanted, tools: known.all, context,
           });
         }
-        // A message to an offscreen document that is not there resolves
-        // undefined, and reading .ok off it threw a TypeError that reached
-        // the panel as "Cannot read properties of undefined (reading 'ok')"
-        // - a card about our own plumbing, offered as if it were about the
-        // page.
+        // A missing offscreen document resolves undefined.
         if (!plan) {
           respond({ ok: false, error: "the local model did not answer - it may still be loading" });
           return;
@@ -17256,9 +13108,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           respond({ ok: true, modelReply: plan.text, calledOn: route.global });
           return;
         }
-        // A prompted model can name a tool that does not exist, which the
-        // native API could not. Page tools are not in TOOL_DEFS and are
-        // resolved by executeToolCall, so only a name in neither is wrong.
+        // A named tool must exist in TOOL_DEFS or among the page's tools.
         const isKnown = findToolDef(route.global, plan.toolCall.name)
           || known.page.some((t) => t.name === plan.toolCall.name);
         if (!isKnown) {
@@ -17271,9 +13121,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           return;
         }
         const result = await executeToolCall(route.global, plan.toolCall);
-        // The model's choice, what the scorer would have chosen, and how long
-        // the difference cost. Without this "the model is wrong" cannot be
-        // told from "the model is slow".
+        // The model's choice, the scorer's, and the time it cost.
         const chose = plan.toolCall ? plan.toolCall.name : "(none)";
         const note = plan.scorerPick === undefined ? undefined
           : plan.agreed
@@ -17287,10 +13135,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           modelChose: chose, scorerWouldChoose: plan.scorerPick, agreed: plan.agreed,
           display });
       } catch (err) {
-        // The stack, not only the message. "Cannot read properties of
-        // undefined (reading 'ok')" arrived in a card with no way to find
-        // out where from, and hunting it by reading every ".ok" in a
-        // thousand-line handler is not a debugging method.
+        // The stack, not only the message.
         debugLog("[smartAsk] threw", err && err.stack ? err.stack : err);
         respond({ ok: false, error: String((err && err.message) || err) });
       } finally {
